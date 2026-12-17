@@ -70,6 +70,19 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
   mobileInput.tabIndex = -1;
   mount.append(mobileInput);
 
+  // Windows disables the IME while a non-editable element has focus, so desktop keyboard
+  // focus lives in the textarea. Touch devices focus it only on tap, to avoid popping up
+  // the on-screen keyboard.
+  const coarsePointer = window.matchMedia('(pointer: coarse)').matches;
+  const onMountFocus = () => {
+    if (!coarsePointer) mobileInput.focus({ preventScroll: true });
+  };
+  mount.addEventListener('focus', onMountFocus);
+  // Refocusing while already inside would cancel an ongoing composition.
+  const focusInput = () => {
+    if (!mount.contains(document.activeElement)) mount.focus();
+  };
+
   const modifiers = { ctrl: false, alt: false };
   let state = 'connecting';
   let failure = null;
@@ -129,7 +142,8 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
   };
   const onMobileKeyDown = event => {
     event.stopPropagation();
-    if (event.isComposing || composing) return;
+    // Physical keys were already sent by Guacamole.Keyboard, which prevents their default.
+    if (event.defaultPrevented || event.isComposing || composing) return;
     const special = { Backspace: 0xff08, Enter: 0xff0d, Tab: 0xff09, Escape: 0xff1b,
       ArrowLeft: 0xff51, ArrowUp: 0xff52, ArrowRight: 0xff53, ArrowDown: 0xff54 };
     if (Object.hasOwn(special, event.key)) {
@@ -206,7 +220,7 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
 
   const mouse = new Guacamole.Mouse(display.getElement());
   const forwardMouse = mouseState => {
-    mount.focus();
+    focusInput();
     client.sendMouseState(mouseState, true);
   };
   mouse.onmousedown = mouse.onmouseup = mouse.onmousemove = forwardMouse;
@@ -215,8 +229,10 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
     if (state === 'connected') client.sendSize(Math.max(1, mount.clientWidth), Math.max(1, mount.clientHeight));
   });
   resizeObserver.observe(mount);
-  const onBlur = () => keyboard.reset();
-  mount.addEventListener('blur', onBlur);
+  const onFocusOut = event => {
+    if (!mount.contains(event.relatedTarget)) keyboard.reset();
+  };
+  mount.addEventListener('focusout', onFocusOut);
 
   // Ctrl+V is handled by the paste event so the remote receives the text, not a keystroke.
   // Ctrl+Shift+Escape is the keyboard escape hatch out of the terminal focus trap.
@@ -271,7 +287,7 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
       onModifiers({ ...modifiers });
     },
     focus() {
-      mount.focus();
+      focusInput();
     },
     disconnect() {
       userInitiated = true;
@@ -282,7 +298,8 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
       userInitiated = true;
       disposed = true;
       resizeObserver.disconnect();
-      mount.removeEventListener('blur', onBlur);
+      mount.removeEventListener('focus', onMountFocus);
+      mount.removeEventListener('focusout', onFocusOut);
       mount.removeEventListener('keydown', onKeyDown, true);
       mount.removeEventListener('paste', onPaste);
       mount.removeEventListener('pointerdown', onTouchFocus);

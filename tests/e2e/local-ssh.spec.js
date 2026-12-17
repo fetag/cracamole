@@ -121,11 +121,29 @@ test('local SSH renders composited terminal and closes normally', async ({ page,
   await page.getByLabel('剪貼簿內容').fill('fixture-panel-paste');
   await page.getByLabel('剪貼簿內容').press('Control+Enter');
   await expect(page.getByLabel('剪貼簿內容')).toBeHidden();
-  await expect(page.locator('#terminal')).toBeFocused();
+  await expect(page.getByRole('textbox', { name: '遠端文字輸入' })).toBeFocused();
   await page.evaluate(() => { window.__testClipboardDenied = true; });
   await page.getByRole('button', { name: '貼上本機剪貼簿' }).click();
   await expect(page.getByText('無法讀取本機剪貼簿，請開啟剪貼簿面板後手動貼入。')).toBeVisible();
   await page.locator('#terminal').click({ position: { x: 30, y: 30 } });
+  // 桌面焦點須停在可編輯元素，Windows 才能切換輸入法；組字完成的文字要送到遠端。
+  const desktopInput = page.getByRole('textbox', { name: '遠端文字輸入' });
+  await expect(desktopInput).toBeFocused();
+  await page.mouse.move(200, 200);
+  await expect(desktopInput).toBeFocused();
+  if (test.info().project.name === 'chromium') {
+    const cdp = await page.context().newCDPSession(page);
+    await page.evaluate(() => {
+      window.__testSent = [];
+      const send = WebSocket.prototype.send;
+      WebSocket.prototype.send = function (data) { window.__testSent.push(String(data)); return send.call(this, data); };
+    });
+    await cdp.send('Input.imeSetComposition', { text: 'ㄓ', selectionStart: 1, selectionEnd: 1 });
+    await cdp.send('Input.insertText', { text: '中' });
+    const keysym = String(0x01000000 + '中'.codePointAt(0));
+    await expect.poll(() => page.evaluate(expected =>
+      window.__testSent.join('').split(expected).length - 1, `3.key,${keysym.length}.${keysym},1.1;`)).toBe(1);
+  }
   await page.keyboard.type('browser-test');
   await page.keyboard.press('Control+k');
   await expect(page.getByRole('searchbox', { name: '搜尋連線' })).toBeFocused();
