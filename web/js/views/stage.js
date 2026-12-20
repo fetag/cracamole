@@ -160,7 +160,7 @@ function explainMissingCredentials(connection, info) {
   };
 }
 
-export async function openSession(connection) {
+export async function openSession(connection, { webrtc = true } = {}) {
   if (current?.state === 'connected') {
     if (current.connection.id === connection.id) {
       setDrawerOpen(false);
@@ -222,6 +222,8 @@ export async function openSession(connection) {
   current.session = createSession({
     connection,
     mount: $('terminal'),
+    webrtc,
+    onRetryWithoutWebrtc: () => retryWithoutWebrtc(connection),
     onState: (state, info) => onSessionState(connection, state, info),
     onClipboard: text => { $('clipboard-text').value = text; },
     onClipboardError: message => toast(message),
@@ -232,6 +234,21 @@ export async function openSession(connection) {
     },
   });
   if (window.matchMedia('(pointer: coarse)').matches) setKeybarVisible(true);
+}
+
+// WebRTC negotiation failed (Phase 3 Stage 0e). A `?webrtc=1` tunnel delivers
+// H.264 over the media channel only, so the classic canvas would stay blank:
+// close this session and reopen the same connection without the webrtc
+// option, which lands on the classic JPEG/PNG path. dispose() suppresses the
+// intermediate closed state (nothing user-facing flashes), and the reopen
+// carries webrtc:false, so it never re-enters the WebRTC path — the fallback
+// cannot loop.
+function retryWithoutWebrtc(connection) {
+  const target = current;
+  if (!target) return;
+  target.session?.dispose();
+  current = null;
+  openSession(connection, { webrtc: false });
 }
 
 export function closeSession({ fromHistory = false, keepHistory = false } = {}) {

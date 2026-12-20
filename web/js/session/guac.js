@@ -1,9 +1,11 @@
 // Session adapter: assembles the Guacamole client and exposes a Session. The
-// rest of the app never sees Guacamole values. The binary-frame tunnel lives in tunnel.js.
+// rest of the app never sees Guacamole values. The binary-frame tunnel lives in
+// tunnel.js and the H.264 WebRTC media path (Phase 3 Stage 0e) in webrtc.js.
 import { MODIFIER_KEYSYMS } from './keys.js';
 import { classify } from './reasons.js';
 import { encodeClipboard, receiveClipboard, sendClipboard } from './text.js';
 import { createBinaryTunnel } from './tunnel.js';
+import { startWebRTC } from './webrtc.js';
 
 const keyboards = new WeakMap(); // Guacamole.Keyboard cannot be detached, so one per mount element
 let libraryLoading = null;
@@ -50,9 +52,13 @@ function keyboardFor(element) {
  * @param {(state:'connecting'|'connected'|'closed', info?:object) => void} options.onState
  * @param {(text:string) => void} options.onClipboard
  * @param {(modifiers:{ctrl:boolean, alt:boolean}) => void} options.onModifiers
+ * @param {boolean} [options.webrtc=true]  attempt the H.264 WebRTC media path once
+ *     connected (RDP only — the only protocol with a media channel)
+ * @param {() => void} [options.onRetryWithoutWebrtc]  WebRTC failed; the caller reopens
+ *     the same connection with webrtc:false (the classic JPEG/PNG path)
  */
 export function createSession({ connection, mount, onState, onClipboard, onModifiers, onEscape,
-  onClipboardError = () => {} }) {
+  onClipboardError = () => {}, webrtc: webrtcEnabled = true, onRetryWithoutWebrtc }) {
   const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
   // Image bands arrive as WebSocket binary messages (raw PNG/JPEG, no
   // base64); the tunnel decodes each frame and hands it to drawBinaryFrame,
@@ -107,6 +113,15 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
   let userInitiated = false;
   let wasConnected = false;
   let disposed = false;
+  let webrtc = null; // startWebRTC handle, only while the media path runs
+  let webrtcStarted = false; // one attempt per session; failure reopens without webrtc
+  // Phase 3 Stage 0e: the H.264 media path exists only in proto-rdp — the only
+  // plugin that delivers encoded frames over the media channel. Other
+  // protocols keep the classic image path; opening them with `?webrtc=1`
+  // would negotiate a peer connection that never carries frames and then
+  // pointlessly reopen the session, so the attempt (and the tunnel parameter)
+  // is RDP-only.
+  const mediaPath = webrtcEnabled && connection.protocol === 'rdp';
 
   function setState(next, info) {
     if (disposed || state === 'closed') return;
@@ -227,6 +242,9 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
     if (clientState === Guacamole.Client.State.CONNECTED) {
       wasConnected = true;
       setState('connected');
+      // Deferred out of the Guacamole state callback so a WebRTC failure (and
+      // the reopen it triggers) never runs inside it.
+      if (mediaPath) queueMicrotask(startWebRTCAttempt);
     } else if (clientState === Guacamole.Client.State.DISCONNECTED) {
       setState('closed', classify({ wasConnected, userInitiated, failure }));
     }
@@ -242,6 +260,52 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
     client.sendMouseState(mouseState, true);
   };
   mouse.onmousedown = mouse.onmouseup = mouse.onmousemove = forwardMouse;
+
+  // Phase 3 Stage 0e: the H.264 media path. A `?webrtc=1` tunnel delivers
+  // encoded frames over the media channel only, so a failed negotiation must
+  // reopen the tunnel without webrtc; the caller does that via
+  // onRetryWithoutWebrtc, and the reopened session carries webrtc:false,
+  // which is what breaks the fallback loop.
+  function startWebRTCAttempt() {
+    if (disposed || state !== 'connected' || webrtcStarted) return;
+    webrtcStarted = true;
+    if (typeof RTCPeerConnection === 'undefined') {
+      // Browser without WebRTC: the tunnel already carries `?webrtc=1`, whose
+      // media-only mode would leave the canvas blank — reopen without it.
+      onRetryWithoutWebrtc?.();
+      return;
+    }
+    webrtc = startWebRTC({
+      connectionId: connection.id,
+      mount,
+      onReady: video => {
+        if (disposed || state !== 'connected') {
+          stopWebRTC();
+          return;
+        }
+        // The video replaces the canvas as the visual; the canvas host is
+        // hidden (it receives no image frames in `?webrtc=1` mode anyway).
+        host.hidden = true;
+        // Mouse events must keep flowing through the Guacamole client, so bind
+        // a second Mouse to the video; the one on the hidden display element
+        // simply stops receiving events. Keyboard focus stays on the mount.
+        const videoMouse = new Guacamole.Mouse(video);
+        videoMouse.onmousedown = videoMouse.onmouseup = videoMouse.onmousemove = forwardMouse;
+      },
+      onFail: () => {
+        if (disposed) return;
+        stopWebRTC();
+        onRetryWithoutWebrtc?.();
+      },
+    });
+  }
+
+  function stopWebRTC() {
+    if (webrtc) {
+      webrtc.stop();
+      webrtc = null;
+    }
+  }
 
   const resizeObserver = new ResizeObserver(() => {
     if (state === 'connected') client.sendSize(Math.max(1, mount.clientWidth), Math.max(1, mount.clientHeight));
@@ -331,19 +395,20 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
       keyboard.onkeydown = null;
       keyboard.onkeyup = null;
       keyboard.reset();
+      stopWebRTC();
       client.disconnect();
       host.remove();
     },
   };
 
-  client.connect(
-    new URLSearchParams({
-      width: mount.clientWidth,
-      height: mount.clientHeight,
-      dpi: 96,
-      binary: 1,
-    }).toString(),
-  );
+  const connectParams = new URLSearchParams({
+    width: mount.clientWidth,
+    height: mount.clientHeight,
+    dpi: 96,
+    binary: 1,
+  });
+  if (mediaPath) connectParams.set('webrtc', '1');
+  client.connect(connectParams.toString());
   onState('connecting');
   return session;
 }
