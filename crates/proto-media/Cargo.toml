@@ -1,0 +1,18 @@
+[package]
+name = "proto-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Pinned: the Phase 3 Stage 0a spike validated this exact version. The default
+# `source` feature builds the bundled Cisco openh264 C sources and links them
+# statically (no runtime library dependency); `nasm-rs` is an optional build
+# dependency whose failure degrades to a C-only build, not a hard requirement.
+openh264 = "=0.9.10"
+thiserror.workspace = true
+
+[features]
+# Placeholder for the Stage 1 hardware encoder (see docs/DECISIONS.md D-09).
+# Not implemented in Stage 0a.
+hw-encode = []
