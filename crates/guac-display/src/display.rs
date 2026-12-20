@@ -20,7 +20,7 @@ pub const MAX_DIMENSION: u32 = 4096;
 /// Composite mode OVER (0xE). The framebuffer is fully opaque, so this equals a replace, but
 /// SRC (0xC) maps to canvas `copy`, which browsers apply to the whole layer (it clears
 /// everything outside the drawn rect), wiping the rest of the terminal on every partial update.
-const COMP_OVER: &str = "14";
+pub const COMP_OVER: &str = "14";
 
 /// Mimetype of the lossless PNG encoding, kept for text/line-art and small bands.
 const MIME_PNG: &str = "image/png";
@@ -57,6 +57,17 @@ const JPEG_SAMPLE_SIDE: u32 = 64;
 /// JPEG quality (1-100). 80 balances size and artefacts for remote-desktop imagery.
 const JPEG_QUALITY: u8 = 80;
 
+/// One recorded intra-framebuffer move: the `src` region was moved to `dst`
+/// (identical `w`/`h`). Recorded by [`Display::copy_rect`] only when the move
+/// can be replayed faithfully (its source and destination are untouched since
+/// the last flush and no other recorded copy overlaps them); emitted as a
+/// Guacamole `copy` instruction on flush.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyOp {
+    pub src: Rect,
+    pub dst: Rect,
+}
+
 /// One unit of [`Display::flush_binary`] output: the binary-channel
 /// equivalent of whatever [`Display::flush`] would have emitted.
 #[derive(Debug)]
@@ -65,6 +76,17 @@ pub enum FlushItem {
     /// instruction; the binary channel keeps it textual (control
     /// instructions never take the binary path).
     Size(u32, u32),
+    /// One safe intra-framebuffer move. Like `size`, this stays a textual
+    /// `copy` instruction even for binary clients: control instructions
+    /// never take the binary path.
+    Copy {
+        src_x: i32,
+        src_y: i32,
+        w: u32,
+        h: u32,
+        dst_x: i32,
+        dst_y: i32,
+    },
     /// One encoded dirty band, ready for the binary channel.
     Frame(BinaryFrame),
 }
@@ -79,6 +101,11 @@ pub struct Display {
     fb: Vec<u8>,
     /// Per pixel row: dirty x-span `[x0, x1)`.
     spans: Vec<Option<(u32, u32)>>,
+    /// Recorded intra-framebuffer moves awaiting a flush (see [`CopyOp`]).
+    /// Every entry already passed the call-time safety gate in
+    /// [`Display::copy_rect`]; a flush replays them as-is, before the `img`
+    /// bands (so a replaying client always reads pixels it already has).
+    copies: Vec<CopyOp>,
     size_dirty: bool,
     next_stream: u32,
     /// Whether the connected client announced `image/jpeg` support (see
@@ -97,6 +124,7 @@ impl Display {
             h,
             fb: vec![0; (w as usize) * (h as usize) * 4],
             spans: vec![None; h as usize],
+            copies: vec![],
             size_dirty: true,
             next_stream: 0,
             jpeg_enabled: false,
@@ -151,6 +179,9 @@ impl Display {
         self.w = w;
         self.h = h;
         self.spans = vec![None; h as usize];
+        // A resize re-encodes the whole framebuffer, so any pending copy is
+        // moot (and would reference stale geometry): drop it.
+        self.copies.clear();
         self.size_dirty = true;
         self.mark_dirty(Rect::new(0, 0, w, h));
     }
@@ -220,45 +251,137 @@ impl Display {
         }
     }
 
-    /// Copy a region within the framebuffer (handles overlap) and mark the destination dirty.
-    pub fn copy_within(&mut self, src: Rect, dx: i32, dy: i32) {
+    /// Copy the `src` region to the destination whose top-left is `(dx, dy)`
+    /// (same `w`/`h`), recording a [`CopyOp`] for the bytes actually moved.
+    /// Overlap is handled by snapshotting the source rows first: a scroll's
+    /// destination commonly overlaps its source, and copying through this
+    /// compact buffer gives the same safety as a `memmove` without reasoning
+    /// about per-row copy direction.
+    ///
+    /// The move always happens in the framebuffer. Whether it is *also*
+    /// replayed to the client as a Guacamole `copy` instruction is decided
+    /// here, at call time, from the dirty spans: a replaying client applies
+    /// `copy` instructions before the flush's `img` bands, so a recorded copy
+    /// must read exactly the pixels the client already has. A pixel written
+    /// since the last flush is exactly what the spans record, so the move is
+    /// replayed only when neither the effective source nor the destination
+    /// carries a dirty span and no other recorded copy overlaps them.
+    /// Otherwise the destination is marked dirty and re-encoded as an
+    /// ordinary band on flush.
+    ///
+    /// Deciding at call time (not flush time) is what makes terminal scrolls
+    /// work: the renderer moves the scrolled band first and paints the new
+    /// rows afterwards, so by flush time the band's source rows are dirty —
+    /// but the client still replays the copy against its pre-paint pixels,
+    /// exactly the bytes the server's snapshot read. A flush-time check
+    /// could not tell the two orders apart and would reject every scroll.
+    ///
+    /// `(dx, dy)` is the absolute destination top-left (the same convention
+    /// the VNC `CopyRect` decoder uses), not a displacement. The recorded
+    /// [`CopyOp`] is clipped to the framebuffer on every edge and matches the
+    /// memmoved bytes pixel-for-pixel, so a replayed `copy` never moves a
+    /// pixel the server did not.
+    pub fn copy_rect(&mut self, src: Rect, dx: i32, dy: i32) {
         let src = src.clip_to(self.w, self.h);
         if src.is_empty() {
             return;
         }
+        // Clip the destination to the framebuffer; only the columns and rows
+        // that actually land inside are moved (and recorded).
+        let x0 = dx.max(0);
+        let x1 = dx.saturating_add(src.w as i32).min(self.w as i32);
+        if x0 >= x1 {
+            return; // nothing lands horizontally
+        }
+        let col0 = (x0 - dx) as usize;
+        let ncols = (x1 - x0) as usize;
+        // Rows whose destination row `dy + row` lands in `[0, h)`.
+        let row_lo = (-dy).max(0) as usize;
+        let row_hi = (self.h as i32 - dy).min(src.h as i32).max(0) as usize;
+        if row_lo >= row_hi {
+            return; // nothing lands vertically
+        }
+        let nrows = (row_hi - row_lo) as u32;
+        // The exact sub-rectangle that will move, pixel-identical to the blit
+        // below: snapshot rows `[row_lo, row_hi)` at columns
+        // `[col0, col0 + ncols)` (source rows `src.y + row_lo`, source columns
+        // `src.x + col0`) land at destination rows `dy + row_lo`, columns `x0`.
+        let eff_src = Rect::new(
+            src.x + col0 as i32,
+            src.y + row_lo as i32,
+            ncols as u32,
+            nrows,
+        );
+        let eff_dst = Rect::new(x0, dy + row_lo as i32, ncols as u32, nrows);
+        // Call-time safety gate (see the method docs): replay only when the
+        // source and destination are untouched since the last flush and no
+        // other recorded copy overlaps them.
+        let replayable = !self.rect_dirty(&eff_src)
+            && !self.rect_dirty(&eff_dst)
+            && !self.copies.iter().any(|c| {
+                c.src.intersects(&eff_src)
+                    || c.src.intersects(&eff_dst)
+                    || c.dst.intersects(&eff_src)
+                    || c.dst.intersects(&eff_dst)
+            });
         let src_w4 = (src.w * 4) as usize;
         // Snapshot the source rows first: the destination may overlap the source
         // (that is the whole point of a scroll), and copying through this compact
-        // buffer gives the same overlap safety as a memmove / `[u8]::copy_within`
-        // without reasoning about per-row copy direction.
+        // buffer gives the same overlap safety as a memmove without reasoning
+        // about per-row copy direction.
         let mut tmp = Vec::with_capacity((src.w * src.h * 4) as usize);
         for y in src.y as u32..src.y as u32 + src.h {
             let o = ((y * self.w + src.x as u32) * 4) as usize;
             tmp.extend_from_slice(&self.fb[o..o + src_w4]);
         }
         // Blit the snapshot back one row at a time, clipped to the framebuffer.
-        let dst = Rect::new(dx, dy, src.w, src.h);
-        let x0 = dx.max(0);
-        let x1 = dx.saturating_add(src.w as i32).min(self.w as i32);
-        if x0 < x1 {
-            let col0 = (x0 - dx) as usize;
-            let ncols = (x1 - x0) as usize;
-            for row in 0..src.h as i32 {
-                let ty = dy + row;
-                if ty < 0 || ty as u32 >= self.h {
-                    continue;
-                }
-                let tmp_start = row as usize * src_w4 + col0 * 4;
-                let dst_start = ((ty as u32 * self.w + x0 as u32) * 4) as usize;
-                self.fb[dst_start..dst_start + ncols * 4]
-                    .copy_from_slice(&tmp[tmp_start..tmp_start + ncols * 4]);
-            }
+        for row in row_lo..row_hi {
+            let ty = (dy + row as i32) as u32;
+            let tmp_start = row * src_w4 + col0 * 4;
+            let dst_start = ((ty * self.w + x0 as u32) * 4) as usize;
+            self.fb[dst_start..dst_start + ncols * 4]
+                .copy_from_slice(&tmp[tmp_start..tmp_start + ncols * 4]);
         }
-        self.mark_dirty(dst);
+        if replayable {
+            self.copies.push(CopyOp {
+                src: eff_src,
+                dst: eff_dst,
+            });
+        } else {
+            // Not replayable: the server framebuffer still moved, but the
+            // client must receive the destination as an ordinary band.
+            self.mark_dirty(eff_dst);
+        }
+    }
+
+    /// Whether any pixel row of `r` carries a dirty span overlapping it.
+    /// The spans record every write since the last flush, so a clean result
+    /// proves nothing wrote to `r` in between (the memmove inside
+    /// [`copy_rect`] is the one write that does not mark dirty; it is
+    /// represented by the recorded [`CopyOp`] or by the fallback marking).
+    fn rect_dirty(&self, r: &Rect) -> bool {
+        let y0 = r.y.max(0) as u32;
+        let y1 = r.bottom().min(self.h as i64) as u32;
+        (y0..y1).any(|y| match &self.spans[y as usize] {
+            Some((a, b)) => (*a as i64) < r.right() && (r.x as i64) < (*b as i64),
+            None => false,
+        })
+    }
+
+    /// Collect the recorded copies and the dirty bands to encode.
+    ///
+    /// Safety is decided at [`Display::copy_rect`] call time, not here: a
+    /// recorded copy already has a source the client provably still holds
+    /// (untouched since the last flush) and a destination no other recorded
+    /// copy shares, and a flush emits every `copy` before any `img` band.
+    /// So the flush replays the copies as-is; a copy that failed the gate
+    /// was never recorded and its destination re-encodes as a band.
+    fn take_copies(&mut self) -> (Vec<CopyOp>, Vec<Rect>) {
+        (std::mem::take(&mut self.copies), self.dirty_bands())
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.size_dirty || self.spans.iter().any(Option::is_some)
+        self.size_dirty || !self.copies.is_empty() || self.spans.iter().any(Option::is_some)
     }
 
     /// Dirty bands: consecutive dirty pixel rows merged, x-range = union of their spans.
@@ -362,6 +485,26 @@ impl Display {
     /// Returns an empty vec when nothing changed.
     pub fn flush(&mut self) -> Vec<Instruction> {
         let mut out = vec![];
+        let (kept, bands) = self.take_copies();
+        // Replayed moves go out first: their sources are pixels the client
+        // provably still has (untouched since the last flush), so the bands
+        // that follow can never make a copy read stale pixels.
+        for c in kept {
+            out.push(Instruction::new(
+                "copy",
+                [
+                    "0".to_string(),
+                    c.src.x.to_string(),
+                    c.src.y.to_string(),
+                    c.src.w.to_string(),
+                    c.src.h.to_string(),
+                    COMP_OVER.to_string(),
+                    "0".to_string(),
+                    c.dst.x.to_string(),
+                    c.dst.y.to_string(),
+                ],
+            ));
+        }
         if self.size_dirty {
             out.push(Instruction::new(
                 "size",
@@ -369,7 +512,7 @@ impl Display {
             ));
             self.size_dirty = false;
         }
-        for band in self.dirty_bands() {
+        for band in bands {
             // Adaptive encoding: large colourful bands (photos/video) go lossy
             // JPEG for a big bitrate/CPU win; small or low-saturation bands
             // (text, line art) stay lossless PNG so glyphs remain sharp.
@@ -417,11 +560,22 @@ impl Display {
     /// `binary` handshake instruction may receive frames).
     pub fn flush_binary(&mut self) -> Vec<FlushItem> {
         let mut out = vec![];
+        let (kept, bands) = self.take_copies();
+        for c in kept {
+            out.push(FlushItem::Copy {
+                src_x: c.src.x,
+                src_y: c.src.y,
+                w: c.src.w,
+                h: c.src.h,
+                dst_x: c.dst.x,
+                dst_y: c.dst.y,
+            });
+        }
         if self.size_dirty {
             out.push(FlushItem::Size(self.w, self.h));
             self.size_dirty = false;
         }
-        for band in self.dirty_bands() {
+        for band in bands {
             let (mime, data) = if self.prefers_jpeg(band) {
                 (Mime::Jpeg, self.encode_jpeg(band))
             } else {
@@ -592,7 +746,7 @@ mod tests {
             .iter()
             .filter_map(|i| match i {
                 FlushItem::Frame(f) => Some((f.x.to_string(), f.y.to_string())),
-                FlushItem::Size(..) => None,
+                FlushItem::Size(..) | FlushItem::Copy { .. } => None,
             })
             .collect();
         assert_eq!(text_bands, bin_bands);
@@ -610,7 +764,7 @@ mod tests {
             .iter()
             .filter_map(|i| match i {
                 FlushItem::Frame(f) => Some(f.mime),
-                FlushItem::Size(..) => None,
+                FlushItem::Size(..) | FlushItem::Copy { .. } => None,
             })
             .collect();
         // Default (no JPEG capability): lossless PNG only.
@@ -622,7 +776,7 @@ mod tests {
             .iter()
             .filter_map(|i| match i {
                 FlushItem::Frame(f) => Some(f.mime),
-                FlushItem::Size(..) => None,
+                FlushItem::Size(..) | FlushItem::Copy { .. } => None,
             })
             .collect();
         assert_eq!(mimes, vec![Mime::Jpeg]);

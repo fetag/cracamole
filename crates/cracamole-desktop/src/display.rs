@@ -128,6 +128,38 @@ impl Display {
                 self.blit(stream)?;
                 Ok(true)
             }
+            "copy" => {
+                // copy,srclayer,sx,sy,w,h,mask,dstlayer,dx,dy — single layer
+                // 0 with the COMP_OVER mask: the server's recorded
+                // intra-framebuffer move, replayed pixel-for-pixel. The
+                // snapshot keeps overlapping source/destination (a scroll)
+                // identical to the server's memmove.
+                if args.len() != 9 || args[0] != "0" || args[5] != "14" || args[6] != "0" {
+                    return Err("unsupported copy");
+                }
+                let (sx, sy, w, h) = (number(1)?, number(2)?, number(3)?, number(4)?);
+                let (dx, dy) = (number(7)?, number(8)?);
+                if w == 0 || h == 0 {
+                    return Err("empty copy");
+                }
+                if sx.checked_add(w).is_none_or(|e| e > self.width)
+                    || sy.checked_add(h).is_none_or(|e| e > self.height)
+                    || dx.checked_add(w).is_none_or(|e| e > self.width)
+                    || dy.checked_add(h).is_none_or(|e| e > self.height)
+                {
+                    return Err("copy out of bounds");
+                }
+                let mut buf = vec![0u8; w * h * 4];
+                for y in 0..h {
+                    let src = ((sy + y) * self.width + sx) * 4;
+                    buf[y * w * 4..(y + 1) * w * 4].copy_from_slice(&self.pixels[src..src + w * 4]);
+                }
+                for y in 0..h {
+                    let dst = ((dy + y) * self.width + dx) * 4;
+                    self.pixels[dst..dst + w * 4].copy_from_slice(&buf[y * w * 4..(y + 1) * w * 4]);
+                }
+                Ok(true)
+            }
             _ => Err("unsupported display instruction"),
         }
     }

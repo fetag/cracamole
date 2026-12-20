@@ -28,6 +28,10 @@ enum Mode {
     /// picker: binary frames for a client that announced `binary`, text
     /// `size`/`img`/`blob`/`end` for everyone else.
     Frames,
+    /// Paint a per-row pattern, flush, then scroll up two rows (a pure
+    /// intra-framebuffer move) and flush again: the move must reach the
+    /// client as a single `copy` instruction on either channel.
+    Scroll,
 }
 
 struct TestPlugin {
@@ -126,6 +130,23 @@ impl ProtocolPlugin for TestPlugin {
                     assert!(ctx.tx.flush_display(&mut display).await?);
                     ctx.tx.sync().await?;
                     // Stay alive until the client disconnects.
+                    ctx.tx.cancelled().await;
+                    Ok(())
+                }
+                Mode::Scroll => {
+                    let mut display = guac_display::Display::new(64, 32);
+                    for y in 0..32u32 {
+                        display.fill_rect(
+                            guac_display::Rect::new(0, y as i32, 64, 1),
+                            [0x10, 0x20 + y as u8, 0x30, 0xFF],
+                        );
+                    }
+                    assert!(ctx.tx.flush_display(&mut display).await?);
+                    // Scroll up by two rows: source rows 2..31 land at rows
+                    // 0..29; rows 30..31 keep their colours.
+                    display.copy_rect(guac_display::Rect::new(0, 2, 64, 30), 0, 0);
+                    assert!(ctx.tx.flush_display(&mut display).await?);
+                    ctx.tx.sync().await?;
                     ctx.tx.cancelled().await;
                     Ok(())
                 }
@@ -809,6 +830,91 @@ async fn bin_05_binary_frames_replay_through_the_testkit() {
     );
     h.client
         .send(Instruction::new("sync", [sync.args[0].clone()]))
+        .await
+        .unwrap();
+}
+
+/// Assert the post-scroll framebuffer of `Mode::Scroll`: rows 0..29 hold the
+/// colours of source rows 2..31, rows 30..31 were never touched.
+fn assert_scrolled_pixels(replay: &guac_testkit::DisplayReplay) {
+    for y in 0..30usize {
+        let expected = [0x10u8, 0x22 + y as u8, 0x30, 0xFF];
+        for x in [0usize, 32, 63] {
+            assert_eq!(
+                replay.pixel(0, x, y),
+                Some(expected),
+                "scrolled pixel ({x},{y})"
+            );
+        }
+    }
+    for y in [30usize, 31] {
+        let expected = [0x10u8, 0x20 + y as u8, 0x30, 0xFF];
+        assert_eq!(replay.pixel(0, 7, y), Some(expected), "untouched row {y}");
+    }
+    assert!(
+        replay.unsupported.is_empty(),
+        "replay hit: {:?}",
+        replay.unsupported
+    );
+}
+
+#[tokio::test]
+async fn scroll_copy_roundtrips_through_the_text_channel() {
+    use guac_testkit::DisplayReplay;
+    let mut h = start(Mode::Scroll, 65536, quick_cfg());
+    h.client.handshake("test", &[], 64, 32).await;
+    let mut replay = DisplayReplay::new();
+    let mut saw_copy = false;
+    loop {
+        let ins = h.client.recv().await.expect("EOF before sync");
+        if ins.opcode == "sync" {
+            break;
+        }
+        if ins.opcode == "copy" {
+            saw_copy = true;
+        }
+        replay.apply(&ins);
+    }
+    assert!(
+        saw_copy,
+        "the scroll must be replayed as a copy instruction, got {:?}",
+        h.client.log
+    );
+    assert_scrolled_pixels(&replay);
+    h.client
+        .send(Instruction::new("sync", ["0"]))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn scroll_copy_roundtrips_through_the_binary_channel() {
+    use guac_testkit::DisplayReplay;
+    let mut h = start(Mode::Scroll, 65536, quick_cfg());
+    h.client.binary = true;
+    h.client.handshake("test", &[], 64, 32).await;
+    let mut replay = DisplayReplay::new();
+    let mut saw_copy = false;
+    loop {
+        let unit = h.client.recv_unit().await.expect("EOF before sync");
+        match unit {
+            guac_testkit::SessionInput::Instruction(ins) if ins.opcode == "sync" => break,
+            guac_testkit::SessionInput::Instruction(ins) => {
+                if ins.opcode == "copy" {
+                    saw_copy = true;
+                }
+                replay.apply(&ins);
+            }
+            guac_testkit::SessionInput::Binary(frame) => replay.apply_frame(&frame),
+        }
+    }
+    assert!(
+        saw_copy,
+        "a safe scroll must stay a textual copy instruction even for binary clients"
+    );
+    assert_scrolled_pixels(&replay);
+    h.client
+        .send(Instruction::new("sync", ["0"]))
         .await
         .unwrap();
 }

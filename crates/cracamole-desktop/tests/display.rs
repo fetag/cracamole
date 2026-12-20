@@ -142,6 +142,33 @@ fn binary_frames_render_the_same_pixels_as_the_text_channel() {
                 binary_client.apply_frame(&frame).unwrap();
                 last_frame = Some(frame);
             }
+            FlushItem::Copy {
+                src_x,
+                src_y,
+                w,
+                h,
+                dst_x,
+                dst_y,
+            } => {
+                // Control instructions stay textual even for binary clients
+                // (same mapping guac-session's flush_display applies).
+                binary_client
+                    .apply(&Instruction::new(
+                        "copy",
+                        [
+                            "0".to_string(),
+                            src_x.to_string(),
+                            src_y.to_string(),
+                            w.to_string(),
+                            h.to_string(),
+                            "14".to_string(),
+                            "0".to_string(),
+                            dst_x.to_string(),
+                            dst_y.to_string(),
+                        ],
+                    ))
+                    .unwrap();
+            }
         }
     }
     assert_eq!(binary_client.dimensions(), (32, 24));
@@ -151,4 +178,91 @@ fn binary_frames_render_the_same_pixels_as_the_text_channel() {
     let mut bad = last_frame.unwrap();
     bad.x = 30;
     assert!(binary_client.apply_frame(&bad).is_err());
+}
+
+#[test]
+fn copy_moves_pixels_exactly_like_the_server_memmove() {
+    let mut server = ServerDisplay::new(16, 12);
+    for y in 0..12u32 {
+        server.fill_rect(Rect::new(0, y as i32, 16, 1), [y as u8, 0, 0, 255]);
+    }
+    let mut client = Display::default();
+    for instruction in server.flush() {
+        client.apply(&instruction).unwrap();
+    }
+    // Scroll up by 2 rows: rows 2..11 land at 0..9 (an overlapping memmove).
+    server.copy_rect(Rect::new(0, 2, 16, 10), 0, 0);
+    let out = server.flush();
+    assert!(
+        out.iter().any(|i| i.opcode == "copy"),
+        "a pure scroll flushes as a copy: {out:?}"
+    );
+    for instruction in out {
+        client.apply(&instruction).unwrap();
+    }
+    assert_eq!(client.pixels(), server.framebuffer());
+    // Row 0 now holds what row 2 held before the move.
+    assert_eq!(&client.pixels()[0..4], &[2, 0, 0, 255]);
+}
+
+#[test]
+fn copy_rejects_out_of_bounds_and_bad_layers() {
+    let mut client = Display::default();
+    client
+        .apply(&Instruction::new("size", ["0", "8", "8"]))
+        .unwrap();
+    assert!(
+        client
+            .apply(&Instruction::new(
+                "copy",
+                ["1", "0", "0", "4", "4", "14", "0", "0", "0"]
+            ))
+            .is_err(),
+        "non-zero source layer"
+    );
+    assert!(
+        client
+            .apply(&Instruction::new(
+                "copy",
+                ["0", "0", "0", "4", "4", "12", "0", "0", "0"]
+            ))
+            .is_err(),
+        "non-OVER channel mask"
+    );
+    assert!(
+        client
+            .apply(&Instruction::new(
+                "copy",
+                ["0", "6", "0", "4", "4", "14", "0", "0", "0"]
+            ))
+            .is_err(),
+        "source out of bounds"
+    );
+    assert!(
+        client
+            .apply(&Instruction::new(
+                "copy",
+                ["0", "0", "0", "4", "4", "14", "0", "6", "0"]
+            ))
+            .is_err(),
+        "destination out of bounds"
+    );
+    assert!(
+        client
+            .apply(&Instruction::new(
+                "copy",
+                ["0", "0", "0", "0", "4", "14", "0", "0", "0"]
+            ))
+            .is_err(),
+        "empty copy"
+    );
+    assert!(
+        client
+            .apply(&Instruction::new(
+                "copy",
+                ["0", "0", "0", "4", "4", "14", "0", "2", "2"]
+            ))
+            .unwrap(),
+        "in-bounds copy applies"
+    );
 }

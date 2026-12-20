@@ -23,6 +23,12 @@ const MIN_COLS: usize = 2;
 const MIN_ROWS: usize = 1;
 const MAX_COLS: usize = 1000;
 const MAX_ROWS: usize = 500;
+/// Scroll detection (see [`Terminal::detect_scroll`]): a candidate
+/// displacement is only worth a `copy` when at least this fraction of the
+/// overlap rows reproduce their previous content. Kept as a ratio so the
+/// check stays in integer arithmetic (`matches * DEN >= NUM * overlap`).
+const SCROLL_MATCH_NUM: usize = 9;
+const SCROLL_MATCH_DEN: usize = 10;
 
 #[derive(Default)]
 struct Shared {
@@ -454,6 +460,17 @@ impl Terminal {
             display.fill_rect(Rect::new(0, 0, self.width_px, self.height_px), bg);
             self.prev_hashes.clear();
             self.force_full = false;
+        } else if self.term.grid().display_offset() == 0 {
+            // A pure vertical scroll moves the whole visible band; replay it
+            // as one framebuffer `copy` plus a repaint of the rows that
+            // actually changed, instead of diffing every row. Any frame that
+            // is not a clean scroll falls through to the per-row diff below,
+            // which is correct for any change.
+            if let Some(k) = self.detect_scroll(&hashes) {
+                self.render_scrolled(display, &hashes, k);
+                self.prev_hashes = hashes;
+                return;
+            }
         }
         for (row, h) in hashes.iter().enumerate() {
             if self.prev_hashes.get(row) != Some(h) {
@@ -461,6 +478,102 @@ impl Terminal {
             }
         }
         self.prev_hashes = hashes;
+    }
+
+    /// Detect a pure vertical scroll of the visible band and return its
+    /// signed displacement (positive = content moved up, negative = moved
+    /// down), or `None` when the frame is not a clean scroll — the caller
+    /// then falls back to the per-row diff, which is correct for any change.
+    ///
+    /// Displacement `k` ("content moved up `k` rows") means new row `i`
+    /// carries old row `i + k`'s content. Count the overlap rows that
+    /// reproduce their source row (`hashes[i] == prev_hashes[i + k]`); the
+    /// best displacement (most matches, ties to the smaller `|k|`) must
+    /// reproduce at least [`SCROLL_MATCH_NUM`]/[`SCROLL_MATCH_DEN`] of the
+    /// overlap. The row hash includes the cursor bit, so a one-line scroll
+    /// legitimately loses exactly one overlap row — the row the cursor just
+    /// left — and 90% tolerates that for any screen of 11 rows or more.
+    ///
+    /// Correctness never depends on picking the true displacement:
+    /// [`render_scrolled`] repaints every row whose post-copy content
+    /// differs from the grid, so a wrong `k` only costs a redundant copy.
+    fn detect_scroll(&self, hashes: &[u64]) -> Option<isize> {
+        let rows = self.rows;
+        if rows < 2 || self.prev_hashes.len() != rows || hashes == self.prev_hashes.as_slice() {
+            return None;
+        }
+        let prev = &self.prev_hashes;
+        let mut best: Option<(usize, isize)> = None; // (matches, k)
+        for step in 1..rows {
+            for k in [step as isize, -(step as isize)] {
+                let overlap = rows - step;
+                let mut matches = 0usize;
+                for (i, h) in hashes.iter().enumerate() {
+                    let j = i as isize + k;
+                    if j >= 0 && (j as usize) < rows && *h == prev[j as usize] {
+                        matches += 1;
+                    }
+                }
+                if matches * SCROLL_MATCH_DEN >= SCROLL_MATCH_NUM * overlap {
+                    let better = match best {
+                        None => true,
+                        Some((m, bk)) => matches > m || (matches == m && k.abs() < bk.abs()),
+                    };
+                    if better {
+                        best = Some((matches, k));
+                    }
+                }
+            }
+        }
+        best.map(|(_, k)| k)
+    }
+
+    /// Replay a detected scroll: move the overlapping band with one
+    /// framebuffer `copy`, then repaint exactly the rows whose content the
+    /// move did not produce. `k` is the signed displacement from
+    /// [`detect_scroll`]; the caller has already checked `display_offset == 0`
+    /// and that `prev_hashes` has one entry per row.
+    fn render_scrolled(&mut self, display: &mut Display, hashes: &[u64], k: isize) {
+        let ak = k.unsigned_abs();
+        let overlap = self.rows - ak;
+        // Whole cell rows only: the bottom margin (if `height_px` is not a
+        // multiple of the cell height) must not shift.
+        let copy_h = ((overlap as u32) * self.cell_h).min(self.height_px);
+        if k > 0 {
+            // Content moved up `ak` rows: old rows [ak, rows) now sit at
+            // [0, overlap); move them up as one block.
+            let src_y = (ak as u32 * self.cell_h) as i32;
+            display.copy_rect(Rect::new(0, src_y, self.width_px, copy_h), 0, 0);
+        } else {
+            // Content moved down `ak` rows: old rows [0, overlap) now sit at
+            // [ak, rows); move them down as one block.
+            let dst_y = (ak as u32 * self.cell_h) as i32;
+            display.copy_rect(Rect::new(0, 0, self.width_px, copy_h), 0, dst_y);
+        }
+        // After the move, a row holds the source row's content (moved rows)
+        // or its own old content (untouched rows). Repaint every row whose
+        // grid content differs from that; the repaint's `img` bands land
+        // after the `copy` instruction, so they always win.
+        let mut todo: Vec<usize> = Vec::new();
+        for (y, h) in hashes.iter().enumerate() {
+            let pre = if k > 0 {
+                if y < overlap {
+                    self.prev_hashes[y + ak]
+                } else {
+                    self.prev_hashes[y]
+                }
+            } else if y >= ak {
+                self.prev_hashes[y - ak]
+            } else {
+                self.prev_hashes[y]
+            };
+            if *h != pre {
+                todo.push(y);
+            }
+        }
+        for &y in &todo {
+            self.draw_row(display, y);
+        }
     }
 
     fn row_hashes(&self) -> Vec<u64> {

@@ -222,7 +222,10 @@ pub async fn run(
                         let text = clipboards.finish(&instruction.args[0]).map_err(|_| "invalid clipboard text")?;
                         clipboard.send_replace(Some(Arc::from(text)));
                     }
-                    "size" | "img" | "blob" | "end" => {
+                    // `copy` replays a framebuffer move (terminal scroll);
+                    // the native display applies it pixel-for-pixel like the
+                    // server's memmove.
+                    "size" | "img" | "copy" | "blob" | "end" => {
                         if instruction.opcode == "img" && instruction.args.first().is_some_and(|id| clipboards.contains(id)) { return Err("duplicate stream".into()); }
                         dirty |= display.apply(&instruction).map_err(str::to_string)?;
                     }

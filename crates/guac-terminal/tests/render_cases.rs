@@ -438,3 +438,125 @@ fn rn_12_long_output_scrolls_and_every_visible_row_is_painted() {
         }
     }
 }
+
+#[test]
+fn rn_13_one_line_scroll_replays_a_copy_and_paints_only_the_changed_rows() {
+    let mut r = rig(20, 24);
+    // Fill rows 0..22 with distinct lines; the cursor lands on the empty
+    // bottom row 23 without scrolling yet.
+    let mut s = String::new();
+    for i in 0..23 {
+        s.push_str(&format!("L{i}\r\n"));
+    }
+    r.term.feed(s.as_bytes());
+    r.draw();
+    // One more line feed at the bottom row scrolls the whole band up by one.
+    r.term.feed(b"\r\n");
+    let out = r.draw();
+
+    // The move is one `copy` of the 23 overlapping cell rows ...
+    let copies: Vec<_> = out.iter().filter(|i| i.opcode == "copy").collect();
+    assert_eq!(
+        copies.len(),
+        1,
+        "the scroll must be a single copy instruction: {out:?}"
+    );
+    assert_eq!(
+        copies[0].args,
+        vec![
+            "0".to_string(),
+            "0".to_string(),
+            r.ch.to_string(),
+            (20 * r.cw).to_string(),
+            (23 * r.ch).to_string(),
+            "14".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+        ],
+        "copy src=(0, one cell row) dst=(0, 0)"
+    );
+    // ... plus a repaint of only the row the cursor just left (the row the
+    // hash diff flagged), not the whole screen.
+    let imgs: Vec<_> = out.iter().filter(|i| i.opcode == "img").collect();
+    assert_eq!(
+        imgs.len(),
+        1,
+        "only the row the cursor left re-encodes: {out:?}"
+    );
+    let y: u32 = imgs[0].args[5].parse().unwrap();
+    assert_eq!(y, 22 * r.ch, "the band is row 22");
+
+    // The replayed frame must be pixel-identical to the server framebuffer.
+    for y in 0..24 * r.ch {
+        for x in 0..20 * r.cw {
+            assert_eq!(
+                r.display.pixel(x, y),
+                r.replay.pixel(0, x as usize, y as usize),
+                "pixel ({x},{y}) diverged after the scroll copy"
+            );
+        }
+    }
+    // Content check: the band moved up one row (L0 gone, L1 at row 0).
+    assert_eq!(r.term.row_text(0), "L1");
+    assert_eq!(r.term.row_text(21), "L22");
+}
+
+#[test]
+fn rn_14_downward_scroll_replays_a_copy() {
+    let mut r = rig(20, 12);
+    r.term.feed(b"\x1b[?25l"); // hide the cursor: no cursor-bit noise in the hashes
+                               // Fill all 12 rows with distinct lines (the last line without LF so the
+                               // fill itself never scrolls).
+    let mut s = String::new();
+    for i in 0..11 {
+        s.push_str(&format!("L{i}\r\n"));
+    }
+    s.push_str("L11");
+    r.term.feed(s.as_bytes());
+    r.draw();
+    // Home the cursor, then Reverse Index: at the top of the (full-screen)
+    // scroll region it shifts everything down one row.
+    r.term.feed(b"\x1b[H\x1bM");
+    let out = r.draw();
+
+    let copies: Vec<_> = out.iter().filter(|i| i.opcode == "copy").collect();
+    assert_eq!(
+        copies.len(),
+        1,
+        "the downward scroll must be a single copy instruction: {out:?}"
+    );
+    assert_eq!(
+        copies[0].args,
+        vec![
+            "0".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            (20 * r.cw).to_string(),
+            (11 * r.ch).to_string(),
+            "14".to_string(),
+            "0".to_string(),
+            "0".to_string(),
+            r.ch.to_string(),
+        ],
+        "copy src=(0, 0) dst=(0, one cell row)"
+    );
+    // Only the new blank top row re-encodes.
+    let imgs: Vec<_> = out.iter().filter(|i| i.opcode == "img").collect();
+    assert_eq!(imgs.len(), 1, "only the top row re-encodes: {out:?}");
+    let y: u32 = imgs[0].args[5].parse().unwrap();
+    assert_eq!(y, 0, "the band is row 0");
+
+    for y in 0..12 * r.ch {
+        for x in 0..20 * r.cw {
+            assert_eq!(
+                r.display.pixel(x, y),
+                r.replay.pixel(0, x as usize, y as usize),
+                "pixel ({x},{y}) diverged after the downward scroll copy"
+            );
+        }
+    }
+    // Content check: everything shifted down one row; row 0 is blank.
+    assert_eq!(r.term.row_text(1), "L0");
+    assert_eq!(r.ink(0, 0, BG), 0, "row 0 is blank");
+}

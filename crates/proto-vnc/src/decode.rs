@@ -334,7 +334,7 @@ async fn copy_rect<R: AsyncRead + Unpin>(
     if sx + r.w > sw || sy + r.h > sh {
         return Err(bad("CopyRect source outside the framebuffer"));
     }
-    screen.display.copy_within(
+    screen.display.copy_rect(
         Rect::new(sx as i32, sy as i32, r.w, r.h),
         r.x as i32,
         r.y as i32,

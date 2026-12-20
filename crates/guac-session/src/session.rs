@@ -100,9 +100,10 @@ impl SessionTx {
     /// the classic `size`/`img`/`blob`/`end` text instructions. Returns
     /// whether anything was emitted.
     ///
-    /// Control instructions (`sync`, `size` on resize, …) never take the
-    /// binary path even for binary clients: a resize is still one text
-    /// `size` instruction, bands are frames.
+    /// Control instructions (`sync`, `size` on resize, safe intra-framebuffer
+    /// `copy` moves, …) never take the binary path even for binary clients:
+    /// a resize is still one text `size` instruction, a copy is still one
+    /// text `copy` instruction, bands are frames.
     pub async fn flush_display(&self, display: &mut Display) -> Result<bool, SessionError> {
         if self.caps.binary_frames {
             let mut sent = false;
@@ -112,6 +113,33 @@ impl SessionTx {
                         self.send(Instruction::new(
                             "size",
                             ["0".to_string(), w.to_string(), h.to_string()],
+                        ))
+                        .await?;
+                        sent = true;
+                    }
+                    FlushItem::Copy {
+                        src_x,
+                        src_y,
+                        w,
+                        h,
+                        dst_x,
+                        dst_y,
+                    } => {
+                        // copy srcL srcX srcY srcW srcH mask dstL dstX dstY;
+                        // single layer, OVER composite (opaque framebuffer).
+                        self.send(Instruction::new(
+                            "copy",
+                            [
+                                "0".to_string(),
+                                src_x.to_string(),
+                                src_y.to_string(),
+                                w.to_string(),
+                                h.to_string(),
+                                guac_display::COMP_OVER.to_string(),
+                                "0".to_string(),
+                                dst_x.to_string(),
+                                dst_y.to_string(),
+                            ],
                         ))
                         .await?;
                         sent = true;

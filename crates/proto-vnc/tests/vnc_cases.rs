@@ -704,6 +704,60 @@ async fn vnc_e_04_sixteen_bit_colour_is_requested_and_decoded() {
     server.await.unwrap();
 }
 
+#[tokio::test]
+async fn vnc_e_05_copyrect_is_replayed_as_a_copy_instruction() {
+    let (port, server) = mock(|mut s| async move {
+        open_none(&mut s, 32, 20).await;
+        read_setup(&mut s).await;
+        // Paint a clean 8x8 checkerboard source and let that flush finish.
+        let mut body = vec![];
+        for y in 0..8u16 {
+            for x in 0..8u16 {
+                let c = if (x + y) % 2 == 0 { RED } else { GREEN };
+                body.extend_from_slice(&px32(c));
+            }
+        }
+        s.write_all(&update(&[rect(0, 0, 8, 8, 0, &body)]))
+            .await
+            .unwrap();
+        // CopyRect from the (now clean) source: the flush must replay it as
+        // a single `copy` instruction instead of re-encoding the band.
+        let copy = rect(0, 12, 8, 8, 1, &[0, 0, 0, 0]); // source (0,0)
+        s.write_all(&update(&[copy])).await.unwrap();
+        read_client_message(&mut s).await;
+    })
+    .await;
+    let mut rig = connect(port, &[]).await;
+    // Drain the whole stream; the session ends when the mock closes.
+    let seen = rig.pump(5000).await;
+    let opcodes: Vec<_> = seen.iter().map(|i| i.opcode.as_str()).collect();
+    let copies: Vec<_> = seen.iter().filter(|i| i.opcode == "copy").collect();
+    assert_eq!(
+        copies.len(),
+        1,
+        "expected exactly one copy instruction in {opcodes:?}"
+    );
+    assert_eq!(
+        copies[0].args,
+        vec!["0", "0", "0", "8", "8", "14", "0", "0", "12"]
+    );
+    // The paint band is the only img; the copy added none.
+    assert_eq!(
+        seen.iter().filter(|i| i.opcode == "img").count(),
+        1,
+        "a safe CopyRect must not re-encode any band; got {opcodes:?}"
+    );
+    // The replayed client ends up pixel-identical to the server.
+    for y in 0..8usize {
+        for x in 0..8usize {
+            let expected = if (x + y) % 2 == 0 { RED } else { GREEN };
+            assert_eq!(rig.pixel(x, 12 + y), expected, "pixel ({}, {})", x, 12 + y);
+        }
+    }
+    assert_eq!(rig.pixel(0, 0), RED, "source region untouched");
+    server.await.unwrap();
+}
+
 // ---------------------------------------------------------------------------------------------
 // Hostile servers
 // ---------------------------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-use guac_display::{Display, Rect, MAX_BLOB_BYTES};
+use guac_display::{Display, FlushItem, Rect, MAX_BLOB_BYTES};
 use guac_testkit::DisplayReplay;
 
 // ---- DP-RECT ----
@@ -202,17 +202,189 @@ fn flush_blob_chunking_respects_limit() {
 }
 
 #[test]
-fn copy_within_overlapping_scroll() {
+fn copy_rect_pure_scroll_emits_copy_without_img() {
     let mut d = Display::new(10, 10);
     for y in 0..10u32 {
         d.fill_rect(Rect::new(0, y as i32, 10, 1), [y as u8, 0, 0, 255]);
     }
     d.flush();
-    // scroll up by 2 rows
-    d.copy_within(Rect::new(0, 2, 10, 8), 0, 0);
+    // scroll up by 2 rows: source rows 2..9 land at rows 0..7
+    d.copy_rect(Rect::new(0, 2, 10, 8), 0, 0);
     assert_eq!(d.pixel(0, 0), Some([2, 0, 0, 255]));
     assert_eq!(d.pixel(0, 7), Some([9, 0, 0, 255]));
-    assert_eq!(d.dirty_bands(), vec![Rect::new(0, 0, 10, 8)]);
+    // the move itself marks nothing dirty: it is replayed as a copy
+    assert!(d.dirty_bands().is_empty());
+    let out = d.flush();
+    let copies: Vec<_> = out.iter().filter(|i| i.opcode == "copy").collect();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(
+        copies[0].args,
+        vec!["0", "0", "2", "10", "8", "14", "0", "0", "0"]
+    );
+    assert!(
+        !out.iter().any(|i| i.opcode == "img"),
+        "a pure scroll must not re-encode any band"
+    );
+}
+
+#[test]
+fn copy_rect_overlapping_dirty_band_falls_back_to_img() {
+    let mut d = Display::new(10, 10);
+    d.flush();
+    // The source row is itself dirty: the copy cannot be proven safe, so the
+    // call-time gate in `copy_rect` drops it and marks its destination dirty
+    // for re-encoding as an ordinary band.
+    d.fill_rect(Rect::new(0, 2, 10, 1), [1, 2, 3, 255]);
+    d.copy_rect(Rect::new(0, 2, 10, 4), 0, 0);
+    let out = d.flush();
+    assert!(
+        !out.iter().any(|i| i.opcode == "copy"),
+        "an unsafe copy must not be replayed"
+    );
+    // destination (rows 0..3) merged with the dirty source row 2: one band
+    // covering rows 0..3, re-encoded as an img.
+    let imgs: Vec<_> = out.iter().filter(|i| i.opcode == "img").collect();
+    assert_eq!(imgs.len(), 1);
+    assert_eq!(imgs[0].args[4], "0"); // x
+    assert_eq!(imgs[0].args[5], "0"); // y
+                                      // the dirty state is fully cleared afterwards
+    assert!(d.dirty_bands().is_empty());
+}
+
+#[test]
+fn copy_rect_before_drawing_src_row_still_replays_the_copy() {
+    // The terminal-scroll shape: the move is recorded while the source is
+    // clean, then the renderer paints a row inside the source. The copy must
+    // still be replayed (the client applies it before the band, reading the
+    // same pre-paint bytes the server's snapshot read), and the replayed
+    // frame must be pixel-identical to the server's.
+    let mut d = Display::new(10, 10);
+    for y in 0..10u32 {
+        d.fill_rect(Rect::new(0, y as i32, 10, 1), [y as u8, 0, 0, 255]);
+    }
+    let mut rp = DisplayReplay::new();
+    for i in d.flush() {
+        rp.apply(&i);
+    }
+    // scroll up by 2 rows, then paint the new bottom row (inside the source)
+    d.copy_rect(Rect::new(0, 2, 10, 8), 0, 0);
+    d.fill_rect(Rect::new(0, 9, 10, 1), [77, 88, 99, 255]);
+    let out = d.flush();
+    let copies: Vec<_> = out.iter().filter(|i| i.opcode == "copy").collect();
+    assert_eq!(copies.len(), 1, "the recorded copy must be replayed");
+    let imgs: Vec<_> = out.iter().filter(|i| i.opcode == "img").collect();
+    assert_eq!(imgs.len(), 1, "only the painted row re-encodes");
+    assert_eq!(imgs[0].args[5], "9", "the band is the bottom row");
+    for i in &out {
+        rp.apply(i);
+    }
+    for y in 0..10u32 {
+        for x in 0..10u32 {
+            assert_eq!(
+                d.pixel(x, y),
+                rp.pixel(0, x as usize, y as usize),
+                "pixel ({x},{y}) diverged"
+            );
+        }
+    }
+}
+
+#[test]
+fn copy_rect_replay_matches_memmove_pixel_for_pixel() {
+    // A replaying client must end up pixel-identical to the server after a
+    // sequence of overlapping copies (some replayed, some re-encoded).
+    let mut d = Display::new(16, 16);
+    for y in 0..16u32 {
+        for x in 0..16u32 {
+            d.fill_rect(
+                Rect::new(x as i32, y as i32, 1, 1),
+                [(x * 7 + y * 13) as u8, y as u8, (x ^ y) as u8, 255],
+            );
+        }
+    }
+    let mut replay = DisplayReplay::new();
+    for i in d.flush() {
+        replay.apply(&i);
+    }
+    // scroll up 3, back down 2 (overlaps the first copy), then a horizontal
+    // shift that overlaps both previous destinations
+    d.copy_rect(Rect::new(0, 3, 16, 10), 0, 0);
+    d.copy_rect(Rect::new(0, 0, 16, 12), 0, 2);
+    d.copy_rect(Rect::new(2, 0, 14, 16), 0, 0);
+    for i in d.flush() {
+        replay.apply(&i);
+    }
+    for y in 0..16usize {
+        for x in 0..16usize {
+            assert_eq!(
+                d.pixel(x as u32, y as u32),
+                replay.pixel(0, x, y),
+                "pixel ({x},{y}) diverged after copy replay"
+            );
+        }
+    }
+}
+
+#[test]
+fn flush_binary_emits_copy_item_for_safe_scroll() {
+    let mut d = Display::new(10, 10);
+    for y in 0..10u32 {
+        d.fill_rect(Rect::new(0, y as i32, 10, 1), [y as u8, 0, 0, 255]);
+    }
+    d.flush();
+    d.copy_rect(Rect::new(0, 2, 10, 8), 0, 0);
+    let out = d.flush_binary();
+    assert!(out.iter().any(|i| matches!(
+        i,
+        FlushItem::Copy {
+            src_x: 0,
+            src_y: 2,
+            w: 10,
+            h: 8,
+            dst_x: 0,
+            dst_y: 0
+        }
+    )));
+    assert!(
+        !out.iter().any(|i| matches!(i, FlushItem::Frame(_))),
+        "a pure scroll must not encode any binary frame"
+    );
+}
+
+#[test]
+fn copy_rect_records_only_the_moved_subrectangle_when_clipped() {
+    let mut d = Display::new(10, 10);
+    for y in 0..10u32 {
+        d.fill_rect(Rect::new(0, y as i32, 10, 1), [y as u8, 0, 0, 255]);
+    }
+    d.flush();
+    // source hangs off the right edge (5..15 clipped to 5..10); destination
+    // hangs off the bottom (3..13 clipped to 3..10)
+    d.copy_rect(Rect::new(5, 5, 10, 10), 3, 3);
+    let out = d.flush();
+    let copies: Vec<_> = out.iter().filter(|i| i.opcode == "copy").collect();
+    assert_eq!(copies.len(), 1);
+    // recorded op equals the exact sub-rectangle the memmove touched
+    assert_eq!(
+        copies[0].args,
+        vec!["0", "5", "5", "5", "5", "14", "0", "3", "3"]
+    );
+}
+
+#[test]
+fn resize_drops_pending_copies() {
+    let mut d = Display::new(10, 10);
+    for y in 0..10u32 {
+        d.fill_rect(Rect::new(0, y as i32, 10, 1), [y as u8, 0, 0, 255]);
+    }
+    d.flush();
+    d.copy_rect(Rect::new(0, 2, 10, 8), 0, 0);
+    assert!(d.is_dirty());
+    // a resize re-encodes everything; the stale copy must not be replayed
+    d.resize(12, 12);
+    let out = d.flush();
+    assert!(!out.iter().any(|i| i.opcode == "copy"));
+    assert!(out.iter().any(|i| i.opcode == "size"));
 }
 
 #[test]
