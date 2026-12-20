@@ -37,7 +37,7 @@ async fn connect(port_var: &str, default_port: &str, extra: &[(&str, &str)]) -> 
             HANDSHAKE_TIMEOUT,
         )
         .await?;
-        run_session(reader, w, hs, plugin, SessionConfig::default()).await
+        run_session(reader, w, hs, plugin, SessionConfig::default(), None).await
     });
     let host = env("CRACAMOLE_VNC_HOST", "127.0.0.1");
     let port = env(port_var, default_port);

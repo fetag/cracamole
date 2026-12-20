@@ -23,6 +23,12 @@ pub struct ClientCaps {
     /// that said nothing gets the text channel, which every Guacamole client
     /// understands.
     pub binary_frames: bool,
+    /// The client sent the `webrtc` handshake instruction: the front end can
+    /// receive H.264 video over a WebRTC media channel instead of (or in
+    /// addition to) Guacamole image instructions. Off by default — a client
+    /// that said nothing gets the classic display path. Negotiated like
+    /// `binary`: no arguments, presence is opt-in.
+    pub webrtc: bool,
 }
 
 impl Default for ClientCaps {
@@ -36,6 +42,7 @@ impl Default for ClientCaps {
             image: vec![],
             timezone: None,
             binary_frames: false,
+            webrtc: false,
         }
     }
 }
@@ -115,6 +122,9 @@ where
             // binary frame channel; arguments are unused (the channel has a
             // single format version).
             "binary" => caps.binary_frames = true,
+            // Presence of the `webrtc` instruction opts the client into the
+            // H.264 WebRTC media path; like `binary`, arguments are unused.
+            "webrtc" => caps.webrtc = true,
             "timezone" => caps.timezone = ins.args.into_iter().next().filter(|s| !s.is_empty()),
             // Other handshake-time instructions (e.g. "name") are accepted and ignored.
             other => tracing::debug!(opcode = other, "ignoring handshake instruction"),

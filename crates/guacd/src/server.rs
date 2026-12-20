@@ -1,5 +1,6 @@
 //! Accept loop, `select` routing and per-connection session lifecycle.
 
+use bytes::Bytes;
 use guac_protocol::Instruction;
 use guac_session::{
     handshake, new_connection_id, run_session, InstructionReader, ProtocolPlugin, SessionConfig,
@@ -116,7 +117,9 @@ pub async fn serve(
                 match accepted {
                     Ok((stream, peer)) => {
                         let _ = stream.set_nodelay(true);
-                        if tx.send((stream, peer.to_string())).await.is_err() {
+                        // A plain TCP daemon has no in-process front end, so
+                        // there is no H.264 media channel to hand over.
+                        if tx.send((stream, peer.to_string(), None)).await.is_err() {
                             break;
                         }
                     }
@@ -135,9 +138,16 @@ pub async fn serve(
 }
 
 /// Serve already-accepted streams (for example in-memory pipes, so no socket is opened at all)
-/// until `shutdown` fires or the sender side is dropped. Each item carries a peer label for logs.
+/// until `shutdown` fires or the sender side is dropped. Each item carries a peer label for logs
+/// and, for in-process front ends, the optional H.264 media channel (Phase 3 Stage 0c): the
+/// daemon-side half of an mpsc the front end keeps a receiver for, so plugins can deliver
+/// encoded access units straight to it without any socket. `None` keeps the display-only path.
 pub async fn serve_streams<S>(
-    mut incoming: tokio::sync::mpsc::Receiver<(S, String)>,
+    mut incoming: tokio::sync::mpsc::Receiver<(
+        S,
+        String,
+        Option<tokio::sync::mpsc::Sender<Bytes>>,
+    )>,
     registry: Arc<Registry>,
     cfg: ServerConfig,
     shutdown: CancellationToken,
@@ -166,7 +176,7 @@ where
                 }
             }
             received = incoming.recv() => {
-                let Some((stream, peer)) = received else { break };
+                let Some((stream, peer, media)) = received else { break };
                 let Ok(permit) = limit.clone().try_acquire_owned() else {
                     tracing::warn!("connection limit reached; rejecting {peer}");
                     drop(stream);
@@ -176,7 +186,7 @@ where
                 let cfg = cfg.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
-                    handle_connection(stream, registry, cfg).await;
+                    handle_connection(stream, registry, cfg, media).await;
                 });
             }
         }
@@ -192,8 +202,12 @@ where
     Ok(())
 }
 
-async fn handle_connection<S>(stream: S, registry: Arc<Registry>, cfg: ServerConfig)
-where
+async fn handle_connection<S>(
+    stream: S,
+    registry: Arc<Registry>,
+    cfg: ServerConfig,
+    media: Option<tokio::sync::mpsc::Sender<Bytes>>,
+) where
     S: tokio::io::AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let (r, mut w) = tokio::io::split(stream);
@@ -265,7 +279,7 @@ where
     };
 
     tracing::info!("Connection ID is \"{id}\"");
-    let result = run_session(reader, w, hs, plugin, cfg.session.clone()).await;
+    let result = run_session(reader, w, hs, plugin, cfg.session.clone(), media).await;
     match result {
         Ok(()) => {}
         Err(SessionError::Closed) => tracing::debug!("user disconnected"),

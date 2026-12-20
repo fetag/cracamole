@@ -68,6 +68,7 @@ async fn connect(port: u16, extra: &[(&str, &str)]) -> Rig {
                 shutdown_grace: Duration::from_millis(300),
                 ..Default::default()
             },
+            None,
         )
         .await
     });

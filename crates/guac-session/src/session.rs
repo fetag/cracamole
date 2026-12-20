@@ -2,6 +2,7 @@ use crate::clipboard::Clipboards;
 use crate::reader::SessionInput;
 use crate::{ClientCaps, Handshake, InstructionReader, ProtocolPlugin, SessionError};
 use base64::Engine;
+use bytes::Bytes;
 use guac_display::{Display, FlushItem};
 use guac_protocol::{BinaryFrame, Instruction, Status};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -67,11 +68,37 @@ pub struct SessionTx {
     sync: Arc<SyncState>,
     cancel: CancellationToken,
     caps: Arc<ClientCaps>,
+    /// Phase 3 Stage 0c: the daemon→front-end H.264 media channel (one Annex-B
+    /// access unit per `Bytes`). `None` when the session has no media path
+    /// (standalone guacd over TCP, or a front end that did not negotiate the
+    /// `webrtc` capability); plugins gate on [`SessionTx::has_media`].
+    media: Option<mpsc::Sender<Bytes>>,
 }
 
 impl SessionTx {
     pub fn caps(&self) -> &ClientCaps {
         &self.caps
+    }
+
+    /// Whether this session has an H.264 media channel to send to.
+    pub fn has_media(&self) -> bool {
+        self.media.is_some()
+    }
+
+    /// Deliver one encoded H.264 access unit (Annex-B) over the media channel.
+    ///
+    /// When the session has no media channel this is a deliberate no-op that
+    /// still reports `Ok`: a missing channel is a routing fact (standalone
+    /// guacd, or a client that did not negotiate `webrtc`), not a session
+    /// error, and plugins are expected to gate on [`SessionTx::has_media`]
+    /// before encoding anyway. A real send failure (channel closed because
+    /// the front end went away) reports [`SessionError::Closed`] like every
+    /// other output path.
+    pub async fn send_media(&self, h264: Bytes) -> Result<(), SessionError> {
+        match &self.media {
+            Some(sender) => sender.send(h264).await.map_err(|_| SessionError::Closed),
+            None => Ok(()),
+        }
     }
 
     /// Queue an instruction. Waits while the output queue is full.
@@ -329,6 +356,11 @@ fn client_message(e: &SessionError) -> String {
 
 /// Drive one connection after a successful handshake until either side ends it.
 ///
+/// `media` is the optional daemon→front-end H.264 channel (Phase 3 Stage 0c):
+/// when present it is stored on [`SessionTx`] for plugins to deliver encoded
+/// access units via [`SessionTx::send_media`]; `None` keeps the classic
+/// display-only path.
+///
 /// Guarantees:
 /// * a plugin panic is contained and reported as an `error` to this client only;
 /// * client disconnect cancels the plugin, which is aborted after `shutdown_grace`;
@@ -339,6 +371,7 @@ pub async fn run_session<R, W>(
     hs: Handshake,
     plugin: Arc<dyn ProtocolPlugin>,
     cfg: SessionConfig,
+    media: Option<mpsc::Sender<Bytes>>,
 ) -> Result<(), SessionError>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -359,6 +392,7 @@ where
         sync: sync.clone(),
         cancel: cancel.clone(),
         caps: Arc::new(hs.caps),
+        media,
     };
     let ctx = SessionCtx { tx, events: ev_rx };
 

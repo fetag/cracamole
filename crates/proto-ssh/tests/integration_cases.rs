@@ -57,6 +57,7 @@ async fn connect_raw(values: &[(&str, &str)]) -> Rig {
                 shutdown_grace: Duration::from_millis(300),
                 ..Default::default()
             },
+            None,
         )
         .await
     });

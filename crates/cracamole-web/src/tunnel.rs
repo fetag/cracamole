@@ -35,8 +35,11 @@ async fn open_stream(link: &crate::BackendLink) -> Result<BackendStream, String>
         }
         crate::BackendLink::Memory(sender) => {
             let (ours, theirs) = tokio::io::duplex(PIPE_BYTES);
+            // Phase 3 Stage 0c: no media channel yet — the RtcSession that
+            // would consume it is established in Stage 0d, which will create
+            // the mpsc here and pass the sender instead of `None`.
             sender
-                .send((theirs, "web".to_string()))
+                .send((theirs, "web".to_string(), None))
                 .await
                 .map_err(|_| "daemon is not running".to_string())?;
             Ok(Box::new(ours))
@@ -58,6 +61,13 @@ pub struct Size {
     /// (or absence) keeps the text channel, which every client understands.
     #[serde(default)]
     binary: Option<u8>,
+    /// `?webrtc=1` opts the browser into the H.264 WebRTC media path
+    /// (Phase 3 Stage 0c): the handshake announces the `webrtc` capability so
+    /// the daemon-side plugin may deliver encoded access units over the media
+    /// channel instead of Guacamole image instructions. Any other value (or
+    /// absence) keeps the classic display path.
+    #[serde(default)]
+    webrtc: Option<u8>,
 }
 fn width() -> u32 {
     1024
@@ -72,6 +82,10 @@ fn dpi() -> u32 {
 impl Size {
     fn wants_binary(&self) -> bool {
         self.binary == Some(1)
+    }
+
+    fn wants_webrtc(&self) -> bool {
+        self.webrtc == Some(1)
     }
 }
 
@@ -186,6 +200,11 @@ async fn connect(
     if size.wants_binary() {
         // Opt the backend into the binary frame channel for this session.
         instructions.push(Instruction::new("binary", Vec::<String>::new()));
+    }
+    if size.wants_webrtc() {
+        // Opt the backend into the H.264 WebRTC media path for this session
+        // (Phase 3 Stage 0c); negotiated like `binary`, no arguments.
+        instructions.push(Instruction::new("webrtc", Vec::<String>::new()));
     }
     let mut values = vec![args.args[0].clone()];
     values.extend(

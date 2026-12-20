@@ -1,9 +1,11 @@
+use bytes::Bytes;
 use guac_session::*;
 use guac_testkit::SimClient;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::duplex;
+use tokio::sync::mpsc;
 
 const ARGS: &[&str] = &["hostname", "port"];
 
@@ -32,6 +34,10 @@ enum Mode {
     /// intra-framebuffer move) and flush again: the move must reach the
     /// client as a single `copy` instruction on either channel.
     Scroll,
+    /// Report the negotiated capabilities and the media-channel state as a
+    /// `caps` instruction, then deliver two media frames (a no-op when the
+    /// session has no media channel) with a `sent` text marker for each.
+    Caps,
 }
 
 struct TestPlugin {
@@ -150,6 +156,30 @@ impl ProtocolPlugin for TestPlugin {
                     ctx.tx.cancelled().await;
                     Ok(())
                 }
+                Mode::Caps => {
+                    let caps = ctx.tx.caps();
+                    ctx.tx
+                        .send(Instruction::new(
+                            "caps",
+                            [
+                                format!("webrtc={}", caps.webrtc),
+                                format!("binary={}", caps.binary_frames),
+                                format!("media={}", ctx.tx.has_media()),
+                            ],
+                        ))
+                        .await?;
+                    // One media frame plus a text marker each: with a channel
+                    // the bytes must arrive at the receiver in order; without
+                    // one the calls are no-ops that must not fail the session.
+                    for i in 0..2u8 {
+                        ctx.tx.send_media(Bytes::from(vec![b'M', i])).await?;
+                        ctx.tx
+                            .send(Instruction::new("sent", [i.to_string()]))
+                            .await?;
+                    }
+                    while ctx.events.recv().await.is_some() {}
+                    Ok(())
+                }
             };
             finished.fetch_add(1, Ordering::SeqCst);
             r
@@ -173,6 +203,18 @@ fn quick_cfg() -> SessionConfig {
 
 /// Server side performs: read `select`, handshake, run_session.
 fn start(mode: Mode, buf: usize, cfg: SessionConfig) -> Harness {
+    start_media(mode, buf, cfg, None)
+}
+
+/// Same as [`start`] but with an explicit H.264 media channel (Phase 3
+/// Stage 0c): `Some(sender)` hands the plugin a working channel, `None`
+/// keeps the display-only path.
+fn start_media(
+    mode: Mode,
+    buf: usize,
+    cfg: SessionConfig,
+    media: Option<mpsc::Sender<Bytes>>,
+) -> Harness {
     let (c, s) = duplex(buf);
     let started = Arc::new(AtomicUsize::new(0));
     let finished = Arc::new(AtomicUsize::new(0));
@@ -197,7 +239,7 @@ fn start(mode: Mode, buf: usize, cfg: SessionConfig) -> Harness {
             HANDSHAKE_TIMEOUT,
         )
         .await?;
-        run_session(reader, w, hs, plugin, cfg).await
+        run_session(reader, w, hs, plugin, cfg, media).await
     });
     Harness {
         client: SimClient::new(c),
@@ -917,4 +959,58 @@ async fn scroll_copy_roundtrips_through_the_binary_channel() {
         .send(Instruction::new("sync", ["0"]))
         .await
         .unwrap();
+}
+
+// ---- Phase 3 Stage 0c: webrtc capability + H.264 media channel ----
+
+#[tokio::test]
+async fn caps_webrtc_negotiated_and_media_frames_delivered_in_order() {
+    let (media_tx, mut media_rx) = mpsc::channel(4);
+    let h = start_media(Mode::Caps, 65536, quick_cfg(), Some(media_tx));
+    let mut client = h.client;
+    // The `webrtc` handshake instruction opts this client into the media path.
+    client.webrtc = true;
+    client
+        .handshake("test", &[("hostname", "h")], 800, 600)
+        .await;
+    let caps = client.expect("caps").await;
+    assert_eq!(caps.args, ["webrtc=true", "binary=false", "media=true"]);
+    // The plugin processed both media sends (text markers prove the calls
+    // completed without error) ...
+    assert_eq!(client.expect("sent").await.args, ["0"]);
+    assert_eq!(client.expect("sent").await.args, ["1"]);
+    // ... and the web-side receiver got the exact bytes, in order.
+    for expected in [vec![b'M', 0u8], vec![b'M', 1u8]] {
+        let got = tokio::time::timeout(Duration::from_secs(5), media_rx.recv())
+            .await
+            .expect("media frame timed out")
+            .expect("media channel closed early");
+        assert_eq!(got, expected);
+    }
+    client
+        .send(Instruction::new("disconnect", Vec::<String>::new()))
+        .await
+        .unwrap();
+    assert!(h.server.await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn caps_webrtc_absent_by_default_and_media_send_is_a_noop() {
+    // No `webrtc` instruction and no media channel: the capability stays
+    // off, and send_media must be a silent no-op that keeps the session
+    // healthy (standalone guacd over TCP never has a channel).
+    let h = start_media(Mode::Caps, 65536, quick_cfg(), None);
+    let mut client = h.client;
+    client
+        .handshake("test", &[("hostname", "h")], 800, 600)
+        .await;
+    let caps = client.expect("caps").await;
+    assert_eq!(caps.args, ["webrtc=false", "binary=false", "media=false"]);
+    assert_eq!(client.expect("sent").await.args, ["0"]);
+    assert_eq!(client.expect("sent").await.args, ["1"]);
+    client
+        .send(Instruction::new("disconnect", Vec::<String>::new()))
+        .await
+        .unwrap();
+    assert!(h.server.await.unwrap().is_ok());
 }

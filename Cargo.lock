@@ -1583,6 +1583,7 @@ name = "guac-session"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "bytes",
  "guac-display",
  "guac-protocol",
  "guac-testkit",
@@ -1625,6 +1626,7 @@ name = "guacd"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "bytes",
  "guac-protocol",
  "guac-session",
  "guac-terminal",
@@ -3192,6 +3194,7 @@ name = "proto-rdp"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "bytes",
  "guac-display",
  "guac-protocol",
  "guac-session",
@@ -3207,7 +3210,10 @@ dependencies = [
  "ironrdp-session",
  "ironrdp-tls",
  "ironrdp-tokio",
+ "openh264",
+ "proto-media",
  "sha2",
+ "tempfile",
  "tokio",
  "tracing",
  "x509-cert",

@@ -43,7 +43,7 @@ impl Session {
                     shutdown: Some(server_shutdown),
                     ..SessionConfig::default()
                 };
-                let _ = run_session(reader, write, handshake, plugin, config).await;
+                let _ = run_session(reader, write, handshake, plugin, config, None).await;
             }
         });
         let (read, mut writer) = tokio::io::split(client);

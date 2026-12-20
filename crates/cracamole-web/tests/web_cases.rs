@@ -879,6 +879,37 @@ impl ProtocolPlugin for Spy {
     }
 }
 
+/// A plugin that reports the client capabilities the daemon negotiated, as a
+/// `log` instruction. Lets a web-tunnel test assert what the backend saw for
+/// a given `?webrtc=1` / `?binary=1` query.
+struct CapsSpy;
+impl ProtocolPlugin for CapsSpy {
+    fn name(&self) -> &'static str {
+        "ssh"
+    }
+    fn arg_names(&self) -> &'static [&'static str] {
+        &["hostname", "port"]
+    }
+    fn run(&self, mut ctx: SessionCtx, _params: Params) -> BoxFuture<Result<(), SessionError>> {
+        Box::pin(async move {
+            let caps = ctx.tx.caps();
+            ctx.tx
+                .send(Instruction::new(
+                    "log",
+                    [
+                        format!("webrtc={}", caps.webrtc),
+                        format!("binary={}", caps.binary_frames),
+                        format!("media={}", ctx.tx.has_media()),
+                    ],
+                ))
+                .await?;
+            ctx.tx.sync().await?;
+            while let Some(_event) = ctx.events.recv().await {}
+            Ok(())
+        })
+    }
+}
+
 /// A plugin that paints one oversized band (larger than the bridge's
 /// tungstenite write buffer) so the binary path is exercised past any
 /// 128 KiB buffering threshold.
@@ -1167,6 +1198,87 @@ async fn web_tunnel_binary_frame_channel() {
         torn_down,
         "tunnel must tear down on a browser binary message"
     );
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn web_tunnel_webrtc_capability_reaches_the_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = backend.local_addr().unwrap();
+    tokio::spawn(guacd::serve(
+        backend,
+        Arc::new(guacd::Registry::new().with(CapsSpy)),
+        guacd::ServerConfig::default(),
+        shutdown.clone(),
+    ));
+    let service = app(dir.path(), address, shutdown.clone()).await;
+    let cookie = login(&service).await;
+    let (_, _, connection) = call(
+        &service,
+        "POST",
+        "/api/connections",
+        Some(draft()),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web = listener.local_addr().unwrap();
+    let serving = service.clone();
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            serving.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { stop.cancelled().await })
+        .await
+        .unwrap();
+    });
+    // `?webrtc=1` opts the session into the H.264 WebRTC media path.
+    let url = format!(
+        "ws://{web}/api/connections/{}/tunnel?webrtc=1&width=320&height=160",
+        connection["id"].as_str().unwrap()
+    );
+    let mut request = url.as_str().into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("origin", format!("http://{web}").parse().unwrap());
+    request
+        .headers_mut()
+        .insert("cookie", cookie.parse().unwrap());
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", "guacamole".parse().unwrap());
+    let (mut socket, _response) = connect_async(request).await.unwrap();
+
+    // The daemon-side plugin reports the capabilities it negotiated. The
+    // tunnel turned `?webrtc=1` into the `webrtc` handshake instruction, so
+    // the backend saw `webrtc=true`; `binary` stayed off (a separate query);
+    // and `media=false` because this test's backend is a plain TCP daemon
+    // with no in-process media channel (Stage 0c wires the channel only for
+    // the in-process `BackendLink::Memory` front end, and even there it is
+    // `None` until Stage 0d connects the `RtcSession`).
+    let mut parser = Parser::new();
+    let mut log: Option<Vec<String>> = None;
+    while log.is_none() {
+        let message = tokio::time::timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Message::Text(text) = message {
+            parser.feed(text.as_bytes()).unwrap();
+            while let Some(i) = parser.next_instruction() {
+                if i.opcode == "log" {
+                    log = Some(i.args);
+                }
+            }
+        }
+    }
+    assert_eq!(log.unwrap(), ["webrtc=true", "binary=false", "media=false"]);
     shutdown.cancel();
 }
 

@@ -30,7 +30,18 @@ use tokio_util::sync::CancellationToken;
 #[derive(Clone)]
 pub enum BackendLink {
     /// In-memory pipes to a daemon in the same process: no socket exists for anything else to use.
-    Memory(tokio::sync::mpsc::Sender<(tokio::io::DuplexStream, String)>),
+    /// Each item carries the daemon-side pipe end, a peer label, and the
+    /// optional daemon→web H.264 media channel (Phase 3 Stage 0c): the web
+    /// side keeps the mpsc receiver so plugins can deliver encoded access
+    /// units without any socket. Stage 0c always passes `None` here — the
+    /// `RtcSession` that consumes the channel is established in Stage 0d.
+    Memory(
+        tokio::sync::mpsc::Sender<(
+            tokio::io::DuplexStream,
+            String,
+            Option<tokio::sync::mpsc::Sender<bytes::Bytes>>,
+        )>,
+    ),
     /// A TCP daemon. Only for tests: that socket carries no authentication.
     Tcp(SocketAddr),
 }

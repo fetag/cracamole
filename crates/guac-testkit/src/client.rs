@@ -25,6 +25,10 @@ pub struct SimClient {
     /// Send the `binary` handshake instruction, opting the simulated client
     /// into the binary frame channel. Set before [`SimClient::handshake`].
     pub binary: bool,
+    /// Send the `webrtc` handshake instruction, opting the simulated client
+    /// into the H.264 WebRTC media path (Phase 3 Stage 0c). Set before
+    /// [`SimClient::handshake`].
+    pub webrtc: bool,
 }
 
 /// One unit received from the server: a text instruction or a binary frame.
@@ -52,6 +56,7 @@ impl SimClient {
             timeout: Duration::from_secs(5),
             log: vec![],
             binary: false,
+            webrtc: false,
         }
     }
 
@@ -214,6 +219,12 @@ impl SimClient {
         if self.binary {
             // Opt into the binary frame channel; see ClientCaps::binary_frames.
             self.send(Instruction::new("binary", Vec::<String>::new()))
+                .await
+                .unwrap();
+        }
+        if self.webrtc {
+            // Opt into the H.264 WebRTC media path; see ClientCaps::webrtc.
+            self.send(Instruction::new("webrtc", Vec::<String>::new()))
                 .await
                 .unwrap();
         }

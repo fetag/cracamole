@@ -72,7 +72,7 @@ async fn start(
             HANDSHAKE_TIMEOUT,
         )
         .await?;
-        run_session(reader, w, hs, plugin, SessionConfig::default()).await
+        run_session(reader, w, hs, plugin, SessionConfig::default(), None).await
     });
     let mut client = SimClient::new(c);
     client.handshake("termtest", values, 640, 384).await;

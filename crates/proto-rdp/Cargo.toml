@@ -5,9 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+bytes = "1"
 guac-session = { path = "../guac-session" }
 guac-display = { path = "../guac-display" }
 guac-protocol = { path = "../guac-protocol" }
+proto-media = { path = "../proto-media" }
 tokio.workspace = true
 tracing.workspace = true
 ironrdp-connector = "0.12"
@@ -28,3 +30,7 @@ ironrdp-tls = { version = "0.3", features = ["rustls"] }
 [dev-dependencies]
 guac-testkit = { path = "../guac-testkit" }
 tokio = { workspace = true, features = ["test-util"] }
+# Pinned to the exact version proto-media encodes with (Stage 0a), so the
+# integration tests decode with the same codec build.
+openh264 = "=0.9.10"
+tempfile = "3"
