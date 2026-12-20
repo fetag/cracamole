@@ -2,6 +2,9 @@
 
 mod assets;
 mod auth;
+/// Phase 3 Stage 0d: the daemon→browser H.264 media path (registry, entry and
+/// pump) that connects the Stage 0c media channel to the Stage 0b `RtcSession`.
+pub mod media;
 mod protocols;
 mod proxy;
 use cracamole_store as store;
@@ -33,8 +36,10 @@ pub enum BackendLink {
     /// Each item carries the daemon-side pipe end, a peer label, and the
     /// optional daemon→web H.264 media channel (Phase 3 Stage 0c): the web
     /// side keeps the mpsc receiver so plugins can deliver encoded access
-    /// units without any socket. Stage 0c always passes `None` here — the
-    /// `RtcSession` that consumes the channel is established in Stage 0d.
+    /// units without any socket. Phase 3 Stage 0d: the tunnel supplies a real
+    /// sender here when a session opens with `?webrtc=1` (and `None` otherwise,
+    /// which keeps the classic display path); the receiver is pumped into the
+    /// `RtcSession` built by the signaling endpoint.
     Memory(
         tokio::sync::mpsc::Sender<(
             tokio::io::DuplexStream,
@@ -60,6 +65,10 @@ pub struct WebConfig {
     pub trusted_proxies: Vec<std::net::IpAddr>,
     pub backend: BackendLink,
     pub shutdown: CancellationToken,
+    /// Phase 3 Stage 0d: the daemon→browser media registry, shared by the
+    /// tunnel and the signaling endpoint. The owner (main binary) creates one
+    /// per process; tests create their own to observe lifecycle.
+    pub media_registry: Arc<media::MediaRegistry>,
 }
 
 struct App {
@@ -70,6 +79,7 @@ struct App {
     probes: Arc<Semaphore>,
     trusted_proxies: Vec<std::net::IpAddr>,
     shutdown: CancellationToken,
+    media: Arc<media::MediaRegistry>,
 }
 
 #[derive(Debug)]
@@ -133,6 +143,7 @@ pub async fn router(config: WebConfig) -> Result<Router, String> {
         probes: Arc::new(Semaphore::new(4)),
         trusted_proxies: config.trusted_proxies,
         shutdown: config.shutdown,
+        media: config.media_registry,
     });
     Ok(Router::new()
         .route("/", get(|| async { Html(assets::index()) }))
@@ -158,6 +169,7 @@ pub async fn router(config: WebConfig) -> Result<Router, String> {
             get(detail).put(update).delete(remove),
         )
         .route("/api/connections/{id}/tunnel", get(tunnel::upgrade))
+        .route("/api/connections/{id}/webrtc", post(tunnel::webrtc_signal))
         .route(
             "/api/connections/{id}/certificate",
             post(trust::certificate),

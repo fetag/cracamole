@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use cracamole_web::media::{spawn_media_pump, MediaRegistry, MEDIA_CHANNEL_CAPACITY};
 use cracamole_web::rtc::RtcSession;
 use openh264::decoder::{DecodedYUV, Decoder};
 use openh264::formats::{RgbaSliceU8, YUVBuffer, YUVSource as _};
@@ -281,14 +282,16 @@ fn luma_psnr(reference_rgba: &[u8], decoded: &(Vec<u8>, usize)) -> f64 {
     }
 }
 
-/// Negotiates the connection, streams the frames, decodes what came back
-/// and runs the assertions.
-async fn negotiate_and_stream(session: &RtcSession, offerer: &mut Offerer) -> Result<(), String> {
-    // -- non-trickle signaling: both sides finish ICE gathering before the
-    //    SDPs cross, so each description carries every host candidate.
-    //    Mirrors the upstream play_save_disk flow: create_offer does NOT set
-    //    the local description itself (W3C semantics) — without the explicit
-    //    set_local_description the ICE agent never starts gathering.
+/// Non-trickle signaling: the offerer creates an offer, the session answers
+/// it, and both endpoints reach `Connected` (ICE + DTLS-SRTP complete).
+///
+/// Mirrors the upstream play_save_disk flow: create_offer does NOT set the
+/// local description itself (W3C semantics) — without the explicit
+/// set_local_description the ICE agent never starts gathering. The answer must
+/// carry a video m-line: that is the Stage 0d dispatch's "valid offer →
+/// non-empty `m=video` answer" criterion, checked here at the [`RtcSession`]
+/// level (the signaling endpoint's HTTP 200 path runs this same code).
+async fn negotiate_connection(session: &RtcSession, offerer: &mut Offerer) -> Result<(), String> {
     let offer = offerer
         .pc
         .create_offer(None)
@@ -314,6 +317,11 @@ async fn negotiate_and_stream(session: &RtcSession, offerer: &mut Offerer) -> Re
         .ok_or_else(|| "offerer has no local description after gathering".to_owned())?;
 
     let answer = session.answer(offer).await?;
+    assert!(!answer.sdp.is_empty(), "answer SDP is empty");
+    assert!(
+        answer.sdp.contains("m=video"),
+        "answer SDP lacks a video m-line"
+    );
     offerer
         .pc
         .set_remote_description(answer)
@@ -334,26 +342,15 @@ async fn negotiate_and_stream(session: &RtcSession, offerer: &mut Offerer) -> Re
     .map_err(|_| "offerer did not reach Connected within 10s".to_owned())?
     .map_err(|e| format!("offerer connect watch closed: {e}"))?;
 
-    // -- encode and send: keyframe first, then deltas, paced at ~30 fps.
-    let mut encoder =
-        OpenH264Encoder::new(WIDTH, HEIGHT).map_err(|e| format!("encoder setup failed: {e}"))?;
-    let mut source_frames: Vec<Vec<u8>> = Vec::with_capacity(FRAME_COUNT);
-    for index in 0..FRAME_COUNT {
-        let rgba = synthetic_frame(WIDTH, HEIGHT, index);
-        let frame = encoder
-            .encode(&rgba, index == 0)
-            .map_err(|e| format!("encode of frame {index} failed: {e}"))?;
-        session
-            .send_frame(Bytes::from(frame.data))
-            .await
-            .map_err(|e| format!("send_frame of frame {index} failed: {e}"))?;
-        source_frames.push(rgba);
-        tokio::time::sleep(FRAME_INTERVAL).await;
-    }
+    Ok(())
+}
 
-    // -- receive: every access unit the sender produced must arrive, in
-    //    order, and decode. Baseline H.264 has no B-frames, so decode order
-    //    matches encode order.
+/// Receives the access units the offerer reassembled, decodes them and runs
+/// the round-trip assertions: every frame must arrive and decode, the RFC 6184
+/// depacketizer must accept every payload, and the final frame's luma PSNR
+/// against the source must exceed 30 dB. Baseline H.264 has no B-frames, so
+/// decode order matches encode order.
+async fn decode_and_verify(offerer: &mut Offerer, source_frames: &[Vec<u8>]) -> Result<(), String> {
     let mut decoder = Decoder::new().map_err(|e| format!("decoder setup failed: {e}"))?;
     let mut decoded: Vec<(Vec<u8>, usize)> = Vec::new();
     for expected in 1..=FRAME_COUNT {
@@ -379,7 +376,6 @@ async fn negotiate_and_stream(session: &RtcSession, offerer: &mut Offerer) -> Re
         decoded.push(luma_plane(&image));
     }
 
-    // -- assertions.
     let nonempty = offerer.stats.nonempty_packets.load(Ordering::Relaxed);
     let total = offerer.stats.packets.load(Ordering::Relaxed);
     let depacketize_errors = offerer.stats.depacketize_errors.load(Ordering::Relaxed);
@@ -417,6 +413,31 @@ async fn negotiate_and_stream(session: &RtcSession, offerer: &mut Offerer) -> Re
     Ok(())
 }
 
+/// Negotiates the connection, streams the frames directly through the session,
+/// decodes what came back and runs the assertions.
+async fn negotiate_and_stream(session: &RtcSession, offerer: &mut Offerer) -> Result<(), String> {
+    negotiate_connection(session, offerer).await?;
+
+    // -- encode and send: keyframe first, then deltas, paced at ~30 fps.
+    let mut encoder =
+        OpenH264Encoder::new(WIDTH, HEIGHT).map_err(|e| format!("encoder setup failed: {e}"))?;
+    let mut source_frames: Vec<Vec<u8>> = Vec::with_capacity(FRAME_COUNT);
+    for index in 0..FRAME_COUNT {
+        let rgba = synthetic_frame(WIDTH, HEIGHT, index);
+        let frame = encoder
+            .encode(&rgba, index == 0)
+            .map_err(|e| format!("encode of frame {index} failed: {e}"))?;
+        session
+            .send_frame(Bytes::from(frame.data))
+            .await
+            .map_err(|e| format!("send_frame of frame {index} failed: {e}"))?;
+        source_frames.push(rgba);
+        tokio::time::sleep(FRAME_INTERVAL).await;
+    }
+
+    decode_and_verify(offerer, &source_frames).await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn h264_traverses_webrtc_loopback_and_decodes() {
     let result = tokio::time::timeout(OVERALL_TIMEOUT, async {
@@ -436,5 +457,92 @@ async fn h264_traverses_webrtc_loopback_and_decodes() {
             OVERALL_TIMEOUT.as_secs()
         ),
         Ok(outcome) => outcome.expect("loopback run failed"),
+    }
+}
+
+/// Stage 0d: the full server-side media path — the daemon's H.264 access
+/// units travel the media channel (the test's sender standing in for
+/// `SessionTx::send_media`), through [`spawn_media_pump`], into the
+/// [`RtcSession`] the signaling path stores, and out to the real webrtc-rs
+/// peer. The pump must consume nothing before the session is stored (the
+/// first access unit is the keyframe the receiver needs), so the frames below
+/// are deliberately written to the channel while negotiation is still in
+/// flight: they must survive in the bounded channel and arrive complete, and
+/// the pump must exit cleanly once the daemon drops its sender.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn media_channel_feeds_the_session_and_decodes() {
+    let result = tokio::time::timeout(OVERALL_TIMEOUT, async {
+        let registry = MediaRegistry::default();
+        let entry = registry.get_or_create("conn-1");
+
+        // The daemon side of the media channel: exactly what the tunnel
+        // attaches and what a protocol plugin writes per access unit.
+        let (media_tx, media_rx) = mpsc::channel(MEDIA_CHANNEL_CAPACITY);
+        entry.attach_rx(media_rx);
+        let pump = spawn_media_pump(entry.clone());
+
+        let session = Arc::new(RtcSession::new().await?);
+        let mut offerer = build_offerer().await?;
+
+        // Daemon-side streaming task: encode and write to the media channel
+        // while negotiation is still running. The pump waits (holding the
+        // frames in the bounded channel), so nothing may be dropped.
+        let streamer = tokio::spawn(async move {
+            let mut encoder = OpenH264Encoder::new(WIDTH, HEIGHT)
+                .map_err(|e| format!("encoder setup failed: {e}"))?;
+            let mut source_frames: Vec<Vec<u8>> = Vec::with_capacity(FRAME_COUNT);
+            for index in 0..FRAME_COUNT {
+                let rgba = synthetic_frame(WIDTH, HEIGHT, index);
+                let frame = encoder
+                    .encode(&rgba, index == 0)
+                    .map_err(|e| format!("encode of frame {index} failed: {e}"))?;
+                media_tx
+                    .send(Bytes::from(frame.data))
+                    .await
+                    .map_err(|e| format!("send_media of frame {index} failed: {e}"))?;
+                source_frames.push(rgba);
+                tokio::time::sleep(FRAME_INTERVAL).await;
+            }
+            // Drop the sender: the pump's recv() then yields None and it
+            // exits, mirroring a closed daemon session.
+            drop(media_tx);
+            Ok::<_, String>(source_frames)
+        });
+
+        // The signaling path: negotiate, then store the session so the pump
+        // wakes and starts forwarding the buffered keyframe first.
+        let outcome = async {
+            negotiate_connection(&session, &mut offerer).await?;
+            entry
+                .store_rtc(Arc::clone(&session))
+                .map_err(|_| "store_rtc rejected a second session".to_owned())?;
+            // The streamer must complete: a send_media failure here would mean
+            // the channel died mid-stream (a pump bug).
+            let source_frames = streamer
+                .await
+                .map_err(|e| format!("streamer task panicked: {e}"))?
+                .map_err(|e| format!("streaming failed: {e}"))?;
+            decode_and_verify(&mut offerer, &source_frames).await?;
+            // The pump exits on its own once the daemon's sender is gone.
+            pump.await
+                .map_err(|e| format!("media pump panicked: {e}"))?;
+            Ok::<_, String>(())
+        }
+        .await;
+
+        // Production teardown: the entry's shutdown closes the peer connection
+        // (idempotent if the run already closed it) and drops the receiver.
+        let _ = entry.shutdown().await;
+        let _ = offerer.pc.close().await;
+        outcome
+    })
+    .await;
+
+    match result {
+        Err(_elapsed) => panic!(
+            "media-path test exceeded the {}s overall budget",
+            OVERALL_TIMEOUT.as_secs()
+        ),
+        Ok(outcome) => outcome.expect("media-path run failed"),
     }
 }

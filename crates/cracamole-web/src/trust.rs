@@ -229,6 +229,7 @@ mod tests {
             probes: Arc::new(tokio::sync::Semaphore::new(4)),
             trusted_proxies: Vec::new(),
             shutdown: CancellationToken::new(),
+            media: Arc::new(crate::media::MediaRegistry::default()),
         };
         let cancel = CancellationToken::new();
         let draft = crate::store::Draft {

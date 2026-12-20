@@ -4,10 +4,12 @@ use axum::{
     http::{Request, StatusCode},
     Router,
 };
-use cracamole_web::{router, WebConfig};
+use cracamole_web::{media::MediaRegistry, router, WebConfig};
 use futures_util::{SinkExt, StreamExt};
 use guac_protocol::{BinaryFrame, Instruction, Mime, Parser};
 use guac_session::{BoxFuture, InputEvent, Params, ProtocolPlugin, SessionCtx, SessionError};
+use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_H264};
+use rtc::rtp_transceiver::rtp_sender::{RTCRtpCodec, RTCRtpCodecParameters, RtpCodecKind};
 use serde_json::{json, Value};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
@@ -17,6 +19,11 @@ use tokio_tungstenite::{
 };
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
+use webrtc::media_stream::track_remote::TrackRemote;
+use webrtc::peer_connection::{
+    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceGatheringState,
+    RTCPeerConnectionState,
+};
 
 const PASSWORD: &str = "correct-admin-password";
 
@@ -24,6 +31,23 @@ async fn app(
     directory: &std::path::Path,
     backend: SocketAddr,
     shutdown: CancellationToken,
+) -> Router {
+    app_with_registry(
+        directory,
+        backend,
+        shutdown,
+        Arc::new(MediaRegistry::default()),
+    )
+    .await
+}
+
+/// Like [`app`], but with a caller-supplied media registry so a test can
+/// observe the daemon→web media entries (Stage 0d lifecycle assertions).
+async fn app_with_registry(
+    directory: &std::path::Path,
+    backend: SocketAddr,
+    shutdown: CancellationToken,
+    media_registry: Arc<MediaRegistry>,
 ) -> Router {
     router(WebConfig {
         username: "admin".into(),
@@ -33,6 +57,7 @@ async fn app(
         trusted_proxies: Vec::new(),
         backend: backend.into(),
         shutdown,
+        media_registry,
     })
     .await
     .unwrap()
@@ -591,6 +616,7 @@ async fn web_login_rate_limit_and_corrupt_storage_fail_explicitly() {
         trusted_proxies: Vec::new(),
         backend: "127.0.0.1:1".parse::<SocketAddr>().unwrap().into(),
         shutdown: CancellationToken::new(),
+        media_registry: Arc::new(MediaRegistry::default()),
     })
     .await;
     assert!(result.is_err());
@@ -615,6 +641,7 @@ async fn web_trusted_proxy_preserves_independent_login_limits() {
         trusted_proxies: vec!["127.0.0.1".parse().unwrap()],
         backend: "127.0.0.1:1".parse::<SocketAddr>().unwrap().into(),
         shutdown: CancellationToken::new(),
+        media_registry: Arc::new(MediaRegistry::default()),
     })
     .await
     .unwrap();
@@ -1280,6 +1307,394 @@ async fn web_tunnel_webrtc_capability_reaches_the_daemon() {
     }
     assert_eq!(log.unwrap(), ["webrtc=true", "binary=false", "media=false"]);
     shutdown.cancel();
+}
+
+/// Stage 0d: the signaling endpoint's security and lifecycle gates. The happy
+/// path (a valid offer answered with an `m=video` SDP) is exercised at the
+/// [`RtcSession`] level by the loopback test, where a real webrtc-rs offer is
+/// answered; here the endpoint's HTTP-level gates are pinned down. The auth +
+/// same-origin gate is identical to the tunnel's (AGENTS.md: neither may be
+/// bypassed), plus connection lookup and the requirement that a `?webrtc=1`
+/// tunnel be open before a session is negotiated — so signaling can never
+/// create an [`cracamole_web::media::MediaEntry`] (and its UDP/ICE/DTLS
+/// resources) that no tunnel-close would ever clean up.
+#[tokio::test]
+async fn web_webrtc_signaling_endpoint_gates() {
+    let dir = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    let service = app(dir.path(), "127.0.0.1:9".parse().unwrap(), shutdown.clone()).await;
+    let cookie = login(&service).await;
+    // A real connection to signal against.
+    let (_, _, connection) = call(
+        &service,
+        "POST",
+        "/api/connections",
+        Some(draft()),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    let id = connection["id"].as_str().unwrap().to_string();
+    // The body is extracted before the handler runs (axum), so every request
+    // carries a well-formed `{"sdp": ...}`; the gates below all reject before
+    // the SDP is ever parsed, so its content is irrelevant here.
+    let body = json!({"sdp": "not-a-real-sdp"});
+
+    // 401: no cookie — the auth gate rejects before anything else.
+    let (status, _, _) = call(
+        &service,
+        "POST",
+        &format!("/api/connections/{id}/webrtc"),
+        Some(body.clone()),
+        None,
+        "http://localhost",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "signaling without a session must be 401"
+    );
+
+    // 403: a valid session cookie but a foreign Origin — the same-origin gate
+    // rejects (the tunnel enforces the identical gate).
+    let (status, _, _) = call(
+        &service,
+        "POST",
+        &format!("/api/connections/{id}/webrtc"),
+        Some(body.clone()),
+        Some(&cookie),
+        "http://evil.example",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "signaling from a foreign origin must be 403"
+    );
+
+    // 404: an authenticated, same-origin request for a connection that does
+    // not exist.
+    let (status, _, _) = call(
+        &service,
+        "POST",
+        "/api/connections/does-not-exist/webrtc",
+        Some(body.clone()),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "signaling an unknown connection must be 404"
+    );
+
+    // 409: the connection exists but no `?webrtc=1` tunnel has opened, so no
+    // media entry exists yet.
+    let (status, _, _) = call(
+        &service,
+        "POST",
+        &format!("/api/connections/{id}/webrtc"),
+        Some(body.clone()),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "signaling without an open webrtc tunnel must be 409"
+    );
+
+    shutdown.cancel();
+}
+
+/// Stage 0d lifecycle (unit level): the media entry's `shutdown` — what the
+/// tunnel runs when it closes — closes the sender session (releasing
+/// ICE/DTLS/UDP), clears the session slot and drops the daemon→web receiver.
+/// The dispatch's observable criteria: the daemon's next `send_media` reports
+/// `Closed` (H.264 encoding stops), and the session `Arc` is released (the
+/// entry took and closed it), observed here with `Arc::strong_count`.
+#[tokio::test]
+async fn media_entry_shutdown_stops_media_and_closes_session() {
+    let registry = MediaRegistry::default();
+    let entry = registry.get_or_create("conn-1");
+
+    // A real sender session, as the signaling endpoint would store. The test
+    // holds the only Arc until the entry slot takes a clone.
+    let session = Arc::new(cracamole_web::rtc::RtcSession::new().await.unwrap());
+    assert_eq!(Arc::strong_count(&session), 1, "test holds the only Arc");
+    entry
+        .store_rtc(Arc::clone(&session))
+        .expect("first store must succeed");
+    assert_eq!(Arc::strong_count(&session), 2, "entry slot holds an Arc");
+    assert!(entry.rtc().is_some());
+
+    // The daemon→web receiver delivers while attached.
+    let (tx, rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(8);
+    entry.attach_rx(rx);
+    assert!(tx.send(bytes::Bytes::from(vec![0u8; 4])).await.is_ok());
+
+    // Tunnel close: shutdown.
+    entry.shutdown().await;
+
+    // close() ran and the entry released its Arc: only the test's remains.
+    assert_eq!(
+        Arc::strong_count(&session),
+        1,
+        "shutdown must release the session Arc (close ran)"
+    );
+    assert!(
+        entry.rtc().is_none(),
+        "shutdown must clear the session slot"
+    );
+    // The daemon's next send_media reports Closed: no receiver remains, so
+    // H.264 encoding stops (AGENTS.md lifecycle requirement).
+    assert!(
+        tx.send(bytes::Bytes::from(vec![0u8; 4])).await.is_err(),
+        "send_media must report Closed once the tunnel drops the receiver"
+    );
+}
+
+/// Stage 0d lifecycle (tunnel level): opening a `?webrtc=1` tunnel registers a
+/// media entry under the connection id; closing the tunnel removes it from the
+/// registry (and runs the entry's shutdown), so the registry no longer holds
+/// it and a later signal finds no entry.
+#[tokio::test]
+async fn webrtc_tunnel_close_removes_the_media_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = backend.local_addr().unwrap();
+    tokio::spawn(guacd::serve(
+        backend,
+        Arc::new(guacd::Registry::new().with(CapsSpy)),
+        guacd::ServerConfig::default(),
+        shutdown.clone(),
+    ));
+    let registry = Arc::new(MediaRegistry::default());
+    let service =
+        app_with_registry(dir.path(), address, shutdown.clone(), Arc::clone(&registry)).await;
+    let cookie = login(&service).await;
+    let (_, _, connection) = call(
+        &service,
+        "POST",
+        "/api/connections",
+        Some(draft()),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    let id = connection["id"].as_str().unwrap().to_string();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web = listener.local_addr().unwrap();
+    let serving = service.clone();
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            serving.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { stop.cancelled().await })
+        .await
+        .unwrap();
+    });
+
+    // Open the tunnel with `?webrtc=1`: the upgrade registers the media entry
+    // before the WebSocket handshake completes.
+    let url = format!("ws://{web}/api/connections/{id}/tunnel?webrtc=1&width=320&height=240");
+    let mut request = url.as_str().into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("origin", format!("http://{web}").parse().unwrap());
+    request
+        .headers_mut()
+        .insert("cookie", cookie.parse().unwrap());
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", "guacamole".parse().unwrap());
+    let (socket, _response) = connect_async(request).await.unwrap();
+    assert!(
+        registry.get(&id).is_some(),
+        "webrtc tunnel must register a media entry"
+    );
+
+    // Close the tunnel by dropping the socket; the server-side bridge ends and
+    // the tunnel cleanup removes the entry.
+    drop(socket);
+    let removed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if registry.get(&id).is_none() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        removed,
+        "tunnel close must remove the media entry from the registry"
+    );
+    shutdown.cancel();
+}
+
+/// A do-nothing peer connection handler: the signaling test only needs the
+/// peer connection to exist long enough to produce an offer (the endpoint
+/// answers it; no media flows and no connection state matters here).
+struct NoopHandler;
+
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for NoopHandler {
+    async fn on_ice_gathering_state_change(&self, _state: RTCIceGatheringState) {}
+    async fn on_connection_state_change(&self, _state: RTCPeerConnectionState) {}
+    async fn on_track(&self, _track: Arc<dyn TrackRemote>) {}
+}
+
+/// The H.264 codec configuration [`cracamole_web::rtc::RtcSession`]
+/// registers, mirrored by the signaling test's offerer so the answer's
+/// m-line is the unambiguous H.264 one (same parameters as
+/// `rtc_loopback.rs`).
+fn signaling_offer_codec() -> RTCRtpCodecParameters {
+    RTCRtpCodecParameters {
+        rtp_codec: RTCRtpCodec {
+            mime_type: MIME_TYPE_H264.to_owned(),
+            clock_rate: 90000,
+            channels: 0,
+            sdp_fmtp_line: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                .to_owned(),
+            rtcp_feedback: vec![],
+        },
+        payload_type: 102,
+    }
+}
+
+/// Stage 0d: the signaling endpoint's happy path over real HTTP — a genuine
+/// webrtc-rs offer is answered with a non-empty SDP carrying a video
+/// m-line — plus the 400 gate for a malformed SDP on the same open tunnel.
+/// The full ICE/DTLS/media path from offer to decoded frames is the loopback
+/// test in `rtc_loopback.rs` (which runs the same [`cracamole_web::rtc::RtcSession::answer`]
+/// code and asserts the answer carries `m=video`); this test pins the
+/// endpoint's own contract: 200 + `{"sdp": ...}` with `m=video`, and 400 +
+/// the ApiError JSON shape for malformed SDP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn web_webrtc_signaling_answers_a_real_offer() {
+    let outcome = tokio::time::timeout(Duration::from_secs(30), async {
+        let dir = tempfile::tempdir().unwrap();
+        let shutdown = CancellationToken::new();
+        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = backend.local_addr().unwrap();
+        tokio::spawn(guacd::serve(
+            backend,
+            Arc::new(guacd::Registry::new().with(CapsSpy)),
+            guacd::ServerConfig::default(),
+            shutdown.clone(),
+        ));
+        let service = app(dir.path(), address, shutdown.clone()).await;
+        let cookie = login(&service).await;
+        let (_, _, connection) = call(
+            &service,
+            "POST",
+            "/api/connections",
+            Some(draft()),
+            Some(&cookie),
+            "http://localhost",
+        )
+        .await;
+        let id = connection["id"].as_str().unwrap().to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let web = listener.local_addr().unwrap();
+        let serving = service.clone();
+        let stop = shutdown.clone();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                serving.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move { stop.cancelled().await })
+            .await
+            .unwrap();
+        });
+
+        // Open the `?webrtc=1` tunnel so the media entry — and thus
+        // signaling — exists.
+        let url = format!("ws://{web}/api/connections/{id}/tunnel?webrtc=1&width=320&height=240");
+        let mut request = url.as_str().into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("origin", format!("http://{web}").parse().unwrap());
+        request
+            .headers_mut()
+            .insert("cookie", cookie.parse().unwrap());
+        request
+            .headers_mut()
+            .insert("sec-websocket-protocol", "guacamole".parse().unwrap());
+        let (socket, _response) = connect_async(request).await.unwrap();
+
+        let path = format!("/api/connections/{id}/webrtc");
+        let signal = |body: Value| {
+            call(
+                &service,
+                "POST",
+                &path,
+                Some(body),
+                Some(&cookie),
+                "http://localhost",
+            )
+        };
+
+        // 400: a malformed SDP on an authenticated, same-origin request
+        // against the open tunnel. The handler parses before building any
+        // peer connection, so nothing leaks; the body is the ApiError JSON
+        // shape (`{"error": ...}`).
+        let (status, _, body) = signal(json!({"sdp": "not-a-real-sdp"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "SDP 無效");
+
+        // A genuine offer from a real webrtc-rs peer connection carrying a
+        // video transceiver.
+        let mut media_engine = MediaEngine::default();
+        media_engine
+            .register_codec(signaling_offer_codec(), RtpCodecKind::Video)
+            .unwrap();
+        let pc = PeerConnectionBuilder::new()
+            .with_media_engine(media_engine)
+            .with_handler(Arc::new(NoopHandler))
+            .with_udp_addrs(vec!["0.0.0.0:0".to_owned()])
+            .build()
+            .await
+            .unwrap();
+        let pc: Arc<dyn PeerConnection> = Arc::new(pc);
+        pc.add_transceiver_from_kind(RtpCodecKind::Video, None)
+            .await
+            .unwrap();
+        let offer = pc.create_offer(None).await.unwrap();
+
+        // 200: the endpoint answers the offer — a non-empty SDP with a
+        // video m-line, exactly the dispatch's criterion.
+        let (status, _, body) = signal(json!({"sdp": offer.sdp})).await;
+        assert_eq!(status, StatusCode::OK);
+        let answer = body["sdp"].as_str().unwrap();
+        assert!(!answer.is_empty(), "answer SDP is empty");
+        assert!(
+            answer.contains("m=video"),
+            "answer lacks a video m-line: {answer}"
+        );
+
+        let _ = pc.close().await;
+        drop(socket);
+        shutdown.cancel();
+        Ok::<(), String>(())
+    })
+    .await;
+
+    match outcome {
+        Err(_elapsed) => panic!("signaling test exceeded the 30s budget"),
+        Ok(result) => result.expect("signaling test failed"),
+    }
 }
 
 #[tokio::test]

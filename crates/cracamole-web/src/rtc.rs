@@ -230,20 +230,35 @@ impl RtcSession {
             .await
             .map_err(|e| format!("set_local_description failed: {e}"))?;
 
-        // tokio's watch::Receiver::wait_for needs &mut self; cloning is cheap
-        // (an Arc bump) and keeps every method on &self. The clone checks the
-        // current value first, so a gathering-complete that landed before this
-        // call is still observed. The clone must outlive the wait, hence the
-        // explicit binding.
+        // Wait for ICE gathering to complete. This deliberately uses
+        // `changed()` + `borrow_and_update()` rather than `wait_for`:
+        // `wait_for` returns a `watch::Ref` (which holds a
+        // `std::sync::RwLockReadGuard`) that is not `Send`. Leaking that type
+        // into this future would make the Stage 0d signaling handler
+        // non-`Send` (axum's `Handler` requires it), so the wait is written so
+        // the `Ref` is dereferenced to a plain `bool` and dropped inside the
+        // loop, and the wrapped future's output is `Result<(), String>` — no
+        // non-`Send` type is ever bound or held across an await. The clone of
+        // the receiver checks the current value first (`borrow_and_update`),
+        // so a gathering-complete that landed before this call is still
+        // observed. The clone is moved into the wrapped future and must outlive
+        // the wait.
         let mut gathered_rx = self.gathered_rx.clone();
-        let gathered =
-            tokio::time::timeout(GATHER_TIMEOUT, gathered_rx.wait_for(|done| *done)).await;
+        let gathered = tokio::time::timeout(GATHER_TIMEOUT, async move {
+            loop {
+                if *gathered_rx.borrow_and_update() {
+                    return Ok::<(), String>(());
+                }
+                gathered_rx.changed().await.map_err(|e| e.to_string())?;
+            }
+        })
+        .await;
         match gathered {
             Err(_elapsed) => {
                 return Err("ICE gathering did not complete within 5s".to_owned());
             }
-            Ok(Err(e)) => return Err(format!("ICE gathering watch closed: {e}")),
-            Ok(Ok(_ready)) => {}
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(())) => {}
         }
 
         self.pc

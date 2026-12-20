@@ -43,6 +43,9 @@ async fn run() -> Result<(), String> {
         )?,
         backend: cracamole_web::BackendLink::Memory(daemon),
         shutdown: shutdown.clone(),
+        // Phase 3 Stage 0d: one media registry per process, shared by the
+        // tunnel and the signaling endpoint.
+        media_registry: Arc::new(cracamole_web::media::MediaRegistry::default()),
     })
     .await?;
     let listener = TcpListener::bind(address)
