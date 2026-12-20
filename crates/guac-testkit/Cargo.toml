@@ -9,3 +9,5 @@ guac-protocol = { path = "../guac-protocol" }
 tokio.workspace = true
 base64 = "0.23"
 png = "0.18"
+# Test-only JPEG decode; no default features keeps rayon out of the workspace graph.
+jpeg-decoder = { version = "0.3", default-features = false, features = ["platform_independent"] }

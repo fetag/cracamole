@@ -1,7 +1,9 @@
-// The only module that touches the Guacamole client library. The rest of the app sees a Session.
+// Session adapter: assembles the Guacamole client and exposes a Session. The
+// rest of the app never sees Guacamole values. The binary-frame tunnel lives in tunnel.js.
 import { MODIFIER_KEYSYMS } from './keys.js';
 import { classify } from './reasons.js';
 import { encodeClipboard, receiveClipboard, sendClipboard } from './text.js';
+import { createBinaryTunnel } from './tunnel.js';
 
 const keyboards = new WeakMap(); // Guacamole.Keyboard cannot be detached, so one per mount element
 let libraryLoading = null;
@@ -52,11 +54,27 @@ function keyboardFor(element) {
 export function createSession({ connection, mount, onState, onClipboard, onModifiers, onEscape,
   onClipboardError = () => {} }) {
   const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const tunnel = new Guacamole.WebSocketTunnel(
+  // Image bands arrive as WebSocket binary messages (raw PNG/JPEG, no
+  // base64); the tunnel decodes each frame and hands it to drawBinaryFrame,
+  // which is wired to the display once the client exists. Control text
+  // (size, sync, clipboard) still flows through the Guacamole client.
+  let drawBinaryFrame = null;
+  const tunnel = createBinaryTunnel(
     scheme + '//' + location.host + '/api/connections/' + encodeURIComponent(connection.id) + '/tunnel',
+    frame => {
+      if (drawBinaryFrame)
+        drawBinaryFrame(frame);
+    },
   );
   const client = new Guacamole.Client(tunnel);
   const display = client.getDisplay();
+  drawBinaryFrame = frame => {
+    const layer = display.getDefaultLayer();
+    // Same COMP_OVER (0xE) channel mask the text path sets before each img.
+    display.setChannelMask(layer, Guacamole.Layer.OVER);
+    const blob = new Blob([frame.data], { type: frame.mimetype });
+    display.drawBlob(layer, frame.x, frame.y, blob);
+  };
   const host = document.createElement('div');
   host.append(display.getElement());
   mount.append(host);
@@ -319,7 +337,12 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
   };
 
   client.connect(
-    new URLSearchParams({ width: mount.clientWidth, height: mount.clientHeight, dpi: 96 }).toString(),
+    new URLSearchParams({
+      width: mount.clientWidth,
+      height: mount.clientHeight,
+      dpi: 96,
+      binary: 1,
+    }).toString(),
   );
   onState('connecting');
   return session;

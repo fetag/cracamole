@@ -1,4 +1,5 @@
-use guac_protocol::{Instruction, Parser};
+use guac_protocol::{BinaryFrame, BinaryWireReader, Instruction, Parser, WireEvent};
+use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -13,9 +14,26 @@ pub struct SimClient {
     reader: Box<dyn AsyncRead + Unpin + Send>,
     writer: Box<dyn AsyncWrite + Unpin + Send>,
     parser: Parser,
+    framer: BinaryWireReader,
+    pending: VecDeque<SessionInput>,
+    /// Every binary frame received so far, in stream order (see
+    /// [`SimClient::drain_frames`]).
+    frames: Vec<BinaryFrame>,
     pub timeout: Duration,
     /// Every instruction received so far, in order (for assertions/golden recording).
     pub log: Vec<Instruction>,
+    /// Send the `binary` handshake instruction, opting the simulated client
+    /// into the binary frame channel. Set before [`SimClient::handshake`].
+    pub binary: bool,
+}
+
+/// One unit received from the server: a text instruction or a binary frame.
+/// Mirrors `guac_session`'s reader unit so tests can assert on ordered
+/// interleavings without depending on the session crate.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionInput {
+    Instruction(Instruction),
+    Binary(BinaryFrame),
 }
 
 impl SimClient {
@@ -28,8 +46,12 @@ impl SimClient {
             reader: Box::new(r),
             writer: Box::new(w),
             parser: Parser::new(),
+            framer: BinaryWireReader::new(),
+            pending: VecDeque::new(),
+            frames: vec![],
             timeout: Duration::from_secs(5),
             log: vec![],
+            binary: false,
         }
     }
 
@@ -44,12 +66,34 @@ impl SimClient {
     }
 
     /// Next instruction, `None` on EOF; panics on timeout or parse error (test failure).
+    ///
+    /// Binary frames are recorded (see [`SimClient::drain_frames`]) and
+    /// skipped here; use [`SimClient::recv_unit`] to see them in stream
+    /// order together with the instructions.
     pub async fn recv(&mut self) -> Option<Instruction> {
+        loop {
+            match self.recv_unit().await {
+                Some(SessionInput::Instruction(i)) => {
+                    self.log.push(i.clone());
+                    return Some(i);
+                }
+                Some(SessionInput::Binary(_)) => continue,
+                None => return None,
+            }
+        }
+    }
+
+    /// Next unit in stream order: a text instruction or a binary frame.
+    /// Panics on timeout (test failure); frames are also recorded for
+    /// [`SimClient::drain_frames`].
+    pub async fn recv_unit(&mut self) -> Option<SessionInput> {
         let mut buf = [0u8; 4096];
         loop {
-            if let Some(i) = self.parser.next_instruction() {
-                self.log.push(i.clone());
-                return Some(i);
+            if let Some(unit) = self.pending.pop_front() {
+                if let SessionInput::Binary(frame) = &unit {
+                    self.frames.push(frame.clone());
+                }
+                return Some(unit);
             }
             let n = tokio::time::timeout(self.timeout, self.reader.read(&mut buf))
                 .await
@@ -58,29 +102,56 @@ impl SimClient {
             if n == 0 {
                 return None;
             }
-            self.parser
-                .feed(&buf[..n])
-                .expect("SimClient: server sent malformed protocol");
+            self.route(&buf[..n]);
+        }
+    }
+
+    /// Binary frames received so far, in stream order; the queue is drained.
+    pub fn drain_frames(&mut self) -> Vec<BinaryFrame> {
+        std::mem::take(&mut self.frames)
+    }
+
+    /// Split one read chunk into text runs and binary frames, queueing the
+    /// results in stream order. Panics on a malformed frame (test failure).
+    fn route(&mut self, bytes: &[u8]) {
+        let mut events = Vec::new();
+        self.framer
+            .feed(bytes, &mut events)
+            .expect("SimClient: server sent a malformed binary frame");
+        for event in events {
+            match event {
+                WireEvent::Text(text) => {
+                    self.parser
+                        .feed(text)
+                        .expect("SimClient: server sent malformed protocol");
+                    while let Some(i) = self.parser.next_instruction() {
+                        self.pending.push_back(SessionInput::Instruction(i));
+                    }
+                }
+                WireEvent::Frame(frame) => self.pending.push_back(SessionInput::Binary(frame)),
+            }
         }
     }
 
     /// Like `recv` but returns `None` instead of panicking when nothing arrives within `d`.
     pub async fn recv_within(&mut self, d: Duration) -> Option<Instruction> {
-        let old = self.timeout;
-        self.timeout = d;
         let mut buf = [0u8; 4096];
-        let out = loop {
-            if let Some(i) = self.parser.next_instruction() {
-                self.log.push(i.clone());
-                break Some(i);
+        loop {
+            if let Some(unit) = self.pending.pop_front() {
+                match unit {
+                    SessionInput::Instruction(i) => {
+                        self.log.push(i.clone());
+                        return Some(i);
+                    }
+                    SessionInput::Binary(f) => self.frames.push(f),
+                }
             }
             match tokio::time::timeout(d, self.reader.read(&mut buf)).await {
-                Ok(Ok(n)) if n > 0 => self.parser.feed(&buf[..n]).expect("malformed"),
-                _ => break None,
+                Ok(Ok(n)) if n > 0 => self.route(&buf[..n]),
+                // EOF, read error or timeout: nothing arrived in time.
+                _ => return None,
             }
-        };
-        self.timeout = old;
-        out
+        }
     }
 
     /// Receive until an instruction with `opcode` arrives; returns it.
@@ -140,6 +211,12 @@ impl SimClient {
         self.send(Instruction::new("image", ["image/png", "image/jpeg"]))
             .await
             .unwrap();
+        if self.binary {
+            // Opt into the binary frame channel; see ClientCaps::binary_frames.
+            self.send(Instruction::new("binary", Vec::<String>::new()))
+                .await
+                .unwrap();
+        }
         self.send(Instruction::new("timezone", ["UTC"]))
             .await
             .unwrap();

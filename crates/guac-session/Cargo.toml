@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+guac-display = { path = "../guac-display" }
 guac-protocol = { path = "../guac-protocol" }
 thiserror.workspace = true
 tokio.workspace = true

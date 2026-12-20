@@ -51,6 +51,13 @@ impl Screen {
         })
     }
 
+    /// Allow (or forbid) the lossy JPEG path on the framebuffer display; the
+    /// plugin calls this with whether the client's handshake announced
+    /// `image/jpeg`. Until then every band stays lossless PNG.
+    pub fn set_jpeg_enabled(&mut self, enabled: bool) {
+        self.display.set_jpeg_enabled(enabled);
+    }
+
     pub fn size(&self) -> (u32, u32) {
         self.display.size()
     }

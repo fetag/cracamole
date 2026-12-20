@@ -1,7 +1,9 @@
 use crate::clipboard::Clipboards;
+use crate::reader::SessionInput;
 use crate::{ClientCaps, Handshake, InstructionReader, ProtocolPlugin, SessionError};
 use base64::Engine;
-use guac_protocol::{Instruction, Status};
+use guac_display::{Display, FlushItem};
+use guac_protocol::{BinaryFrame, Instruction, Status};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,10 +50,20 @@ struct SyncState {
     acked: watch::Sender<u64>,
 }
 
+/// One unit on the server→client output path. Text instructions keep the
+/// existing wire encoding; binary frames are marked on the raw stream by
+/// [`guac_protocol::binary`] framing (marker + length + payload) and reach
+/// the browser as a single WebSocket binary message via the web bridge.
+#[derive(Debug)]
+pub enum SessionOut {
+    Text(Instruction),
+    Binary(BinaryFrame),
+}
+
 /// Cloneable handle for sending to the client.
 #[derive(Clone)]
 pub struct SessionTx {
-    out: mpsc::Sender<Instruction>,
+    out: mpsc::Sender<SessionOut>,
     sync: Arc<SyncState>,
     cancel: CancellationToken,
     caps: Arc<ClientCaps>,
@@ -64,7 +76,61 @@ impl SessionTx {
 
     /// Queue an instruction. Waits while the output queue is full.
     pub async fn send(&self, ins: Instruction) -> Result<(), SessionError> {
-        self.out.send(ins).await.map_err(|_| SessionError::Closed)
+        self.out
+            .send(SessionOut::Text(ins))
+            .await
+            .map_err(|_| SessionError::Closed)
+    }
+
+    /// Queue one binary image frame. Only meaningful once the client
+    /// announced the `binary` handshake instruction
+    /// ([`ClientCaps::binary_frames`]); the writer frames it for the raw
+    /// stream regardless, so an accidental frame to a text client would be
+    /// silently dropped by its parser — plugins must gate on the capability.
+    pub async fn send_frame(&self, frame: BinaryFrame) -> Result<(), SessionError> {
+        self.out
+            .send(SessionOut::Binary(frame))
+            .await
+            .map_err(|_| SessionError::Closed)
+    }
+
+    /// Send everything dirty on `display` to the client and clear dirty
+    /// state. Clients that announced the binary channel ([`ClientCaps`])
+    /// receive raw PNG/JPEG bands as binary frames; every other client gets
+    /// the classic `size`/`img`/`blob`/`end` text instructions. Returns
+    /// whether anything was emitted.
+    ///
+    /// Control instructions (`sync`, `size` on resize, …) never take the
+    /// binary path even for binary clients: a resize is still one text
+    /// `size` instruction, bands are frames.
+    pub async fn flush_display(&self, display: &mut Display) -> Result<bool, SessionError> {
+        if self.caps.binary_frames {
+            let mut sent = false;
+            for item in display.flush_binary() {
+                match item {
+                    FlushItem::Size(w, h) => {
+                        self.send(Instruction::new(
+                            "size",
+                            ["0".to_string(), w.to_string(), h.to_string()],
+                        ))
+                        .await?;
+                        sent = true;
+                    }
+                    FlushItem::Frame(frame) => {
+                        self.send_frame(frame).await?;
+                        sent = true;
+                    }
+                }
+            }
+            Ok(sent)
+        } else {
+            let out = display.flush();
+            let sent = !out.is_empty();
+            for ins in out {
+                self.send(ins).await?;
+            }
+            Ok(sent)
+        }
     }
 
     /// Emit a `sync` frame boundary and remember it for lag accounting.
@@ -75,14 +141,21 @@ impl SessionTx {
     }
 
     /// Wait until at most `max_unacked` of the sent `sync` frames are still unanswered by the client.
-    pub async fn wait_lag(&self, max_unacked: u64) -> Result<(), SessionError> {
+    ///
+    /// Returns whether the wait was actually needed: `true` when the limit was
+    /// already exceeded on entry (the client is falling behind), `false` when
+    /// the condition held immediately. [`FramePacer`][crate::FramePacer] uses
+    /// this as its congestion signal.
+    pub async fn wait_lag(&self, max_unacked: u64) -> Result<bool, SessionError> {
         let sent = self.sync.sent.load(Ordering::SeqCst);
         let mut rx = self.sync.acked.subscribe();
+        let mut waited = false;
         loop {
             let acked = *rx.borrow_and_update();
             if sent.saturating_sub(acked) <= max_unacked {
-                return Ok(());
+                return Ok(waited);
             }
+            waited = true;
             tokio::select! {
                 r = rx.changed() => if r.is_err() { return Err(SessionError::Closed) },
                 _ = self.cancel.cancelled() => return Err(SessionError::Closed),
@@ -119,7 +192,7 @@ fn ack(stream: &str, status: Status) -> Instruction {
 async fn read_loop<R: AsyncRead + Unpin>(
     mut reader: InstructionReader<R>,
     events: mpsc::Sender<InputEvent>,
-    out: mpsc::Sender<Instruction>,
+    out: mpsc::Sender<SessionOut>,
     sync: Arc<SyncState>,
     max_clipboard: usize,
 ) -> Result<(), SessionError> {
@@ -134,8 +207,18 @@ async fn read_loop<R: AsyncRead + Unpin>(
                 })??,
             None => reader.read().await?,
         };
-        let Some(ins) = next else {
+        let Some(input) = next else {
             return Ok(());
+        };
+        let ins = match input {
+            SessionInput::Instruction(ins) => ins,
+            // The client→server direction has no binary frames (clipboard
+            // stays base64 text); a frame here is a protocol curiosity, not
+            // an error worth tearing the session down over.
+            SessionInput::Binary(frame) => {
+                tracing::debug!(stream = frame.stream, "ignoring binary frame from client");
+                continue;
+            }
         };
         let int = |i: usize| ins.args.get(i).and_then(|s| s.parse::<i64>().ok());
         let ev = match ins.opcode.as_str() {
@@ -169,7 +252,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
             "clipboard" => {
                 if let Some(id) = ins.args.first() {
                     clipboards.open(id, ins.args.get(1).map(String::as_str))?;
-                    let _ = out.send(ack(id, Status::Success)).await;
+                    let _ = out.send(SessionOut::Text(ack(id, Status::Success))).await;
                 }
                 None
             }
@@ -179,14 +262,14 @@ async fn read_loop<R: AsyncRead + Unpin>(
                         SessionError::plugin(Status::ClientBadRequest, "Invalid clipboard base64.")
                     })?;
                     clipboards.append(id, &bytes)?;
-                    let _ = out.send(ack(id, Status::Success)).await;
+                    let _ = out.send(SessionOut::Text(ack(id, Status::Success))).await;
                 }
                 None
             }
             "end" => match ins.args.first() {
                 Some(id) => {
                     let text = clipboards.finish(id)?;
-                    let _ = out.send(ack(id, Status::Success)).await;
+                    let _ = out.send(SessionOut::Text(ack(id, Status::Success))).await;
                     Some(InputEvent::Clipboard(text))
                 }
                 None => None,
@@ -234,7 +317,7 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     let cancel = CancellationToken::new();
-    let (out_tx, mut out_rx) = mpsc::channel::<Instruction>(cfg.out_queue.max(1));
+    let (out_tx, mut out_rx) = mpsc::channel::<SessionOut>(cfg.out_queue.max(1));
     let (ev_tx, ev_rx) = mpsc::channel::<InputEvent>(256);
     let (ack_tx, _) = watch::channel(0u64);
     let sync = Arc::new(SyncState {
@@ -253,17 +336,41 @@ where
 
     let mut writer_h = tokio::spawn(async move {
         let mut buf = Vec::new();
-        while let Some(ins) = out_rx.recv().await {
-            buf.clear();
-            ins.encode_into(&mut buf);
-            while buf.len() < 64 * 1024 {
-                match out_rx.try_recv() {
-                    Ok(more) => more.encode_into(&mut buf),
-                    Err(_) => break,
+        'outer: while let Some(out) = out_rx.recv().await {
+            match out {
+                SessionOut::Text(ins) => {
+                    buf.clear();
+                    ins.encode_into(&mut buf);
+                    while buf.len() < 64 * 1024 {
+                        match out_rx.try_recv() {
+                            Ok(SessionOut::Text(more)) => more.encode_into(&mut buf),
+                            Ok(SessionOut::Binary(frame)) => {
+                                // Flush the pending text first, then the
+                                // frame: the frame carries its own wire
+                                // framing (marker + length), so the receiver
+                                // can never confuse the two.
+                                writer.write_all(&buf).await?;
+                                writer.flush().await?;
+                                buf.clear();
+                                frame.encode_wire_into(&mut buf);
+                                writer.write_all(&buf).await?;
+                                writer.flush().await?;
+                                buf.clear();
+                                continue 'outer;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    writer.write_all(&buf).await?;
+                    writer.flush().await?;
+                }
+                SessionOut::Binary(frame) => {
+                    buf.clear();
+                    frame.encode_wire_into(&mut buf);
+                    writer.write_all(&buf).await?;
+                    writer.flush().await?;
                 }
             }
-            writer.write_all(&buf).await?;
-            writer.flush().await?;
         }
         Ok::<(), std::io::Error>(())
     });
@@ -279,9 +386,12 @@ where
 
     let report = |e: &SessionError| {
         tracing::warn!(status = e.status().code(), "session aborted: {e}");
-        Instruction::new("error", [client_message(e), e.status().code().to_string()])
+        SessionOut::Text(Instruction::new(
+            "error",
+            [client_message(e), e.status().code().to_string()],
+        ))
     };
-    let disconnect = || Instruction::new("disconnect", Vec::<String>::new());
+    let disconnect = || SessionOut::Text(Instruction::new("disconnect", Vec::<String>::new()));
 
     let result: Result<(), SessionError>;
     tokio::select! {

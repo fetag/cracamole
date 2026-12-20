@@ -86,18 +86,48 @@ async fn start(
 }
 
 impl Rig {
-    /// Apply one full frame (up to and including a sync, which is acknowledged).
+    /// Apply one painted frame to the replay and return its instructions.
+    ///
+    /// Syncs ride the 100 ms cadence rather than every flush, so a painted
+    /// frame may arrive without one: collection stops at the next sync, or
+    /// after an idle gap longer than the cadence (which proves this frame
+    /// carried no sync). Waiting for a sync on every frame would cost a
+    /// 5 s heartbeat each.
     async fn frame(&mut self) -> Vec<Instruction> {
-        let f = self.client.frame().await;
-        for i in &f {
-            self.replay.apply(i);
+        let mut v = vec![];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match self.client.recv_within(Duration::from_millis(150)).await {
+                Some(i) => {
+                    if i.opcode == "sync" {
+                        self.client
+                            .send(Instruction::new("sync", [i.args[0].clone()]))
+                            .await
+                            .unwrap();
+                        v.push(i);
+                        break;
+                    }
+                    self.replay.apply(&i);
+                    v.push(i);
+                }
+                None => {
+                    if !v.is_empty() {
+                        // Idle longer than the cadence: the frame had no sync.
+                        break;
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "no frame arrived within 5s"
+                    );
+                }
+            }
         }
         assert!(
             self.replay.unsupported.is_empty(),
             "{:?}",
             self.replay.unsupported
         );
-        f
+        v
     }
 
     async fn cmd(&mut self) -> RemoteCmd {
@@ -394,8 +424,11 @@ async fn ts_10_unacknowledged_frames_stop_the_flow_not_the_memory() {
             syncs += 1;
         }
     }
+    // Cadence syncs (100 ms) plus the inflight cap (3): at most three syncs
+    // ride out before the lag valve stalls the loop for LAG_GIVE_UP. The old
+    // per-frame loop would have produced dozens in this window.
     assert!(
-        syncs <= 2,
+        syncs <= 3,
         "server ran ahead of an unresponsive client: {syncs} syncs"
     );
 }
@@ -504,4 +537,55 @@ async fn ts_16_idle_session_sends_sync_without_repainting() {
         .await
         .unwrap();
     r.server.await.unwrap().unwrap();
+}
+
+/// A flush only carries a `sync` when the previous one is at least
+/// `SYNC_INTERVAL` (100 ms) old. Six bursts 30 ms apart in simulated time
+/// paint six frames, but the cadence admits a single sync (at the 120 ms
+/// flush), where the old per-frame loop sent six. The SimClient handshake
+/// announces `image/jpeg`, so this also pins that terminal text stays
+/// lossless PNG even when the client would accept JPEG. Paused time makes
+/// the schedule exact instead of jitter-dependent.
+#[tokio::test(start_paused = true)]
+async fn ts_17_sync_rides_a_cadence_not_every_frame() {
+    let mut r = start(&[], None, true).await;
+    // Consume the initial blank frame so the cadence clock starts clean.
+    r.frame().await;
+    // Six bursts 30 ms apart: the frame pacer (16 ms) is faster than the
+    // burst spacing, so every burst gets its own painted frame.
+    for i in 0..6 {
+        if i > 0 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        r.remote_tx.send(b"x".to_vec()).await.unwrap();
+    }
+    // Drain for ~400 ms of simulated time (well inside the 5 s heartbeat).
+    let mut syncs = 0;
+    let mut imgs = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+    while tokio::time::Instant::now() < deadline {
+        if let Some(i) = r.client.recv_within(Duration::from_millis(20)).await {
+            if i.opcode == "sync" {
+                syncs += 1;
+                r.client
+                    .send(Instruction::new("sync", [i.args[0].clone()]))
+                    .await
+                    .unwrap();
+            } else if i.opcode == "img" {
+                imgs += 1;
+                assert_eq!(
+                    i.args[3], "image/png",
+                    "terminal text must stay lossless even when the client accepts JPEG"
+                );
+            }
+        }
+    }
+    assert!(
+        imgs >= 4,
+        "six bursts must paint more frames than they sync: {imgs} imgs"
+    );
+    assert_eq!(
+        syncs, 1,
+        "six painted frames 30 ms apart share the 100 ms cadence: one sync (at the 120 ms flush), not six"
+    );
 }

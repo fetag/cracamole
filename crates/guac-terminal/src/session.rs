@@ -6,7 +6,10 @@ use crate::terminal::{Terminal, TerminalOptions};
 use base64::Engine;
 use guac_display::Display;
 use guac_protocol::{Instruction, Status};
-use guac_session::{InputEvent, Params, SessionCtx, SessionError};
+use guac_session::{
+    FramePacer, InputEvent, Params, SessionCtx, SessionError, LAG_GIVE_UP, SYNC_INFLIGHT_LIMIT,
+    SYNC_INTERVAL,
+};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -56,7 +59,9 @@ pub struct TerminalConfig {
     /// Ignore keyboard input and paste (`read-only`).
     pub read_only: bool,
     pub filter: Option<Box<dyn RemoteFilter>>,
-    /// Minimum time between frames.
+    /// Starting minimum time between frames. The shared [`FramePacer`] adapts
+    /// it from the lag valve's outcome within its own bounds; this is only the
+    /// starting point.
     pub frame_interval: Duration,
 }
 
@@ -151,6 +156,10 @@ pub async fn run_terminal(
     let mut term = Terminal::new(options, fonts, w, h);
     term.set_started(start_immediately);
     let mut display = Display::new(w, h);
+    // Only take the lossy JPEG path when the client announced image/jpeg in
+    // its handshake; terminal text is monochrome and stays lossless PNG
+    // anyway, but the gate keeps a client that asked for nothing safe.
+    display.set_jpeg_enabled(ctx.tx.caps().supports_jpeg());
     let mut clip_stream = CLIPBOARD_STREAM_BASE;
 
     // Tell the remote the initial grid size.
@@ -167,6 +176,8 @@ pub async fn run_terminal(
 
     let mut dirty = true;
     let mut last_frame: Option<Instant> = None;
+    let mut last_sync: Option<Instant> = None;
+    let mut pacer = FramePacer::with_start(frame_interval);
     // The official Java tunnel times out after 15 seconds without guacd output.
     // Keep idle terminals and credential prompts alive without repainting them.
     let heartbeat_interval = Duration::from_secs(5);
@@ -176,7 +187,7 @@ pub async fn run_terminal(
 
     loop {
         let next_frame = match (dirty, last_frame) {
-            (true, Some(t)) => Some(t + frame_interval),
+            (true, Some(t)) => Some(t + pacer.interval()),
             (true, None) => Some(Instant::now()),
             _ => None,
         };
@@ -245,9 +256,7 @@ pub async fn run_terminal(
                     None => {
                         // Show whatever the remote printed last, then end the session.
                         term.render(&mut display);
-                        for i in display.flush() {
-                            ctx.tx.send(i).await?;
-                        }
+                        ctx.tx.flush_display(&mut display).await?;
                         ctx.tx.sync().await?;
                         return Ok(());
                     }
@@ -258,19 +267,31 @@ pub async fn run_terminal(
             }
             _ = frame_due => {
                 term.render(&mut display);
-                let frame = display.flush();
-                if !frame.is_empty() {
-                    for i in frame {
-                        ctx.tx.send(i).await?;
-                    }
-                    ctx.tx.sync().await?;
+                if ctx.tx.flush_display(&mut display).await? {
                     last_frame = Some(Instant::now());
-                    // Don't run ahead of a slow client: this also stops us reading from the remote.
-                    tokio::select! {
-                        _ = ctx.tx.wait_lag(2) => {}
-                        _ = tokio::time::sleep(Duration::from_secs(10)) => {
-                            tracing::warn!("client did not acknowledge frames for 10s; continuing");
-                        }
+                    // Sync on a cadence instead of every frame: the frames in
+                    // between stay in flight, so only the sync pays the ack
+                    // round trip. The lag valve rides the same cadence.
+                    if last_sync.is_none_or(|t| t.elapsed() >= SYNC_INTERVAL) {
+                        ctx.tx.sync().await?;
+                        last_sync = Some(Instant::now());
+                        // The lag valve's outcome is the pacer's congestion
+                        // signal: waiting means the client is falling behind,
+                        // so the flush spacing grows; clear checks shrink it
+                        // back. If the session is already tearing down
+                        // (client gone), wait_lag errors — treat that as
+                        // congested; the loop's cancelled branch ends the
+                        // session on the next iteration either way.
+                        let waited = tokio::select! {
+                            r = ctx.tx.wait_lag(SYNC_INFLIGHT_LIMIT) => r.unwrap_or(true),
+                            _ = tokio::time::sleep(LAG_GIVE_UP) => {
+                                tracing::warn!(
+                                    "client did not acknowledge frames for {LAG_GIVE_UP:?}; continuing"
+                                );
+                                true
+                            }
+                        };
+                        pacer.note_lag_check(waited);
                     }
                 }
                 dirty = false;

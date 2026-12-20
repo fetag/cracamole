@@ -1028,3 +1028,62 @@ async fn vnc_l_02_missing_hostname_is_a_bad_request() {
     assert!(plugin.arg_names().contains(&"clipboard-encoding"));
     assert!(!plugin.arg_names().contains(&"ignore-cert"));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Frame pacing
+// ---------------------------------------------------------------------------------------------
+
+/// Frames must not each pay an ack round trip: a flush only carries a `sync`
+/// when the previous one is at least `SYNC_INTERVAL` (100 ms) old, and the lag
+/// valve is checked on that same cadence. The mock drives six 8x4 updates 30 ms
+/// apart in simulated time, so the six flushes span ~150 ms: the cadence admits
+/// exactly two syncs (at 0 ms and 120 ms), where the old per-frame loop sent
+/// six. Paused time makes the schedule exact instead of jitter-dependent.
+#[tokio::test(start_paused = true)]
+async fn vnc_p_01_sync_rides_a_cadence_not_every_frame() {
+    const UPDATES: usize = 6;
+    let (port, server) = mock(|mut s| async move {
+        open_none(&mut s, 8, 4).await;
+        read_setup(&mut s).await;
+        let body = px32(RED).repeat(32);
+        for i in 0..UPDATES {
+            if i > 0 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            s.write_all(&update(&[rect(0, 0, 8, 4, 0, &body)]))
+                .await
+                .unwrap();
+        }
+        // The pull-based loop must still ask for the next update after every
+        // flush, incrementally and at the full desktop size.
+        for _ in 0..UPDATES {
+            let request = read_client_message(&mut s).await;
+            assert_eq!(request, [3, 1, 0, 0, 0, 0, 0, 8, 0, 4]);
+        }
+    })
+    .await;
+    let mut rig = connect(port, &[]).await;
+    let mut syncs = 0;
+    let mut ends = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while ends < UPDATES && tokio::time::Instant::now() < deadline {
+        for i in rig.pump(50).await {
+            match i.opcode.as_str() {
+                "sync" => syncs += 1,
+                "end" => ends += 1,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(ends, UPDATES, "every update must be painted");
+    assert_eq!(
+        syncs, 2,
+        "six flushes 30ms apart share the 100ms cadence: syncs at 0ms and 120ms, not six"
+    );
+    assert_eq!(
+        rig.pixel(0, 0),
+        RED,
+        "the painted pixels must reach the client"
+    );
+    server.await.unwrap();
+}

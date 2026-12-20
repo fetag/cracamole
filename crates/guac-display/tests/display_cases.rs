@@ -146,6 +146,9 @@ fn flush_03_incremental_updates_only_changed_region() {
 fn flush_blob_chunking_respects_limit() {
     use base64::Engine;
     let mut d = Display::new(300, 300);
+    // Opt into the JPEG path so the chunking assertions below exercise the
+    // lossy encoder's output (the pre-gate behaviour for colourful bands).
+    d.set_jpeg_enabled(true);
     // noisy content defeats PNG compression, forcing several blobs
     let mut x = 12345u32;
     for y in 0..300 {
@@ -168,6 +171,10 @@ fn flush_blob_chunking_respects_limit() {
             .unwrap()
             .len();
         assert!(n <= MAX_BLOB_BYTES);
+        // The base64 payload is one protocol element: it must fit the element
+        // cap our own parser enforces (cracamole owns both ends of the
+        // protocol, so the cap is ours to set).
+        assert!(b.args[1].chars().count() <= guac_protocol::MAX_ELEMENT_LEN);
     }
     // guacamole.js appends blob payloads verbatim, so only the last may be padded
     for b in &blobs[..blobs.len() - 1] {
@@ -179,6 +186,19 @@ fn flush_blob_chunking_respects_limit() {
     // every img has a matching end
     let imgs = out.iter().filter(|i| i.opcode == "img").count();
     assert_eq!(imgs, out.iter().filter(|i| i.opcode == "end").count());
+    // The whole instruction stream must survive a real Guacamole parse: an
+    // over-long element would fail here with ElementTooLong.
+    let wire: Vec<u8> = out.iter().flat_map(|i| i.encode()).collect();
+    let mut parser = guac_protocol::Parser::new();
+    parser.feed(&wire).unwrap();
+    let mut parsed = vec![];
+    while let Some(i) = parser.next_instruction() {
+        parsed.push(i);
+    }
+    assert_eq!(
+        parsed, out,
+        "flush output must round-trip through the parser"
+    );
 }
 
 #[test]
@@ -209,6 +229,99 @@ fn stream_ids_are_unique_within_flush() {
         .collect();
     assert_eq!(ids.len(), 2);
     assert_ne!(ids[0], ids[1]);
+}
+
+// ---- Adaptive JPEG/PNG encoding ----
+
+/// Fill the whole display with saturated primaries in 8x8 blocks so the
+/// colourfulness probe sees a high fraction of colourful pixels.
+fn fill_colourful_display(d: &mut Display, w: u32, h: u32) {
+    let primaries = [
+        [255u8, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [255, 255, 0, 255],
+    ];
+    for by in (0..h).step_by(8) {
+        for bx in (0..w).step_by(8) {
+            let c = primaries[((bx / 8 + by / 8) % primaries.len() as u32) as usize];
+            d.fill_rect(Rect::new(bx as i32, by as i32, 8, 8), c);
+        }
+    }
+}
+
+#[test]
+fn adaptive_encoding_picks_jpeg_for_large_colourful_bands() {
+    let mut d = Display::new(256, 256);
+    // The plugin gate: a client that announced image/jpeg (see
+    // ClientCaps::supports_jpeg wiring in the protocol plugins).
+    d.set_jpeg_enabled(true);
+    fill_colourful_display(&mut d, 256, 256);
+    let mimes: Vec<_> = d
+        .flush()
+        .into_iter()
+        .filter(|i| i.opcode == "img")
+        .map(|i| i.args[3].clone())
+        .collect();
+    assert_eq!(mimes, vec!["image/jpeg".to_string()]);
+}
+
+#[test]
+fn adaptive_encoding_keeps_png_for_small_or_monochrome_bands() {
+    // Large but monochrome: the colourfulness gate keeps it lossless.
+    let mut d = Display::new(256, 256);
+    d.fill_rect(Rect::new(0, 0, 256, 256), [120, 120, 120, 255]);
+    let mimes: Vec<_> = d
+        .flush()
+        .into_iter()
+        .filter(|i| i.opcode == "img")
+        .map(|i| i.args[3].clone())
+        .collect();
+    assert_eq!(mimes, vec!["image/png".to_string()]);
+
+    // Small colourful band (below the area gate): stays lossless PNG.
+    let mut d = Display::new(256, 256);
+    fill_colourful_display(&mut d, 256, 256);
+    d.flush();
+    d.fill_rect(Rect::new(0, 0, 32, 32), [255, 0, 0, 255]);
+    let mimes: Vec<_> = d
+        .flush()
+        .into_iter()
+        .filter(|i| i.opcode == "img")
+        .map(|i| i.args[3].clone())
+        .collect();
+    assert_eq!(mimes, vec!["image/png".to_string()]);
+}
+
+#[test]
+fn jpeg_band_roundtrips_through_the_replay_client() {
+    let mut d = Display::new(128, 128);
+    d.set_jpeg_enabled(true);
+    // Solid blocks well away from the band edges: chroma subsampling must not
+    // blur them, so the decoded pixels stay close to the source.
+    d.fill_rect(Rect::new(0, 0, 128, 64), [200, 30, 30, 255]);
+    d.fill_rect(Rect::new(0, 64, 128, 64), [30, 30, 200, 255]);
+    let mut rp = DisplayReplay::new();
+    for i in d.flush() {
+        rp.apply(&i);
+    }
+    assert!(rp.unsupported.is_empty(), "{:?}", rp.unsupported);
+    for (x, y, want) in [
+        (16, 16, [200u8, 30, 30]),
+        (64, 32, [200, 30, 30]),
+        (16, 96, [30, 30, 200]),
+        (100, 110, [30, 30, 200]),
+    ] {
+        let p = rp.pixel(0, x, y).unwrap_or([0, 0, 0, 0]);
+        for c in 0..3 {
+            assert!(
+                p[c].abs_diff(want[c]) <= 8,
+                "channel {c} at ({x},{y}) drifted too far: {:?} vs {want:?}",
+                &p[..3]
+            );
+        }
+        assert_eq!(p[3], 255);
+    }
 }
 
 #[test]

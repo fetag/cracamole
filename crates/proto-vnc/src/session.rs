@@ -1,8 +1,10 @@
 //! Active VNC session: server framebuffer updates -> Guacamole display, client input -> RFB input.
 //!
 //! The update loop is pull-based: the next `FramebufferUpdateRequest` is sent only after the
-//! previous update has been painted, flushed and acknowledged by the browser, which throttles a
-//! fast server to what the client can display.
+//! previous update has been painted and flushed, which throttles a fast server to what the client
+//! can display. A `sync` boundary rides on `SYNC_INTERVAL` rather than every frame, so ordinary
+//! frames stay in flight and do not pay an ack round trip; the lag valve (`wait_lag`) is checked
+//! on that same cadence.
 
 use crate::decode::{Decoder, Message};
 use crate::handshake::{handshake, ServerInit};
@@ -11,7 +13,10 @@ use crate::screen::Screen;
 use crate::settings::VncSettings;
 use base64::Engine as _;
 use guac_protocol::Instruction;
-use guac_session::{connect_tcp, InputEvent, SessionCtx, SessionError, SessionTx, Status};
+use guac_session::{
+    connect_tcp, FramePacer, InputEvent, SessionCtx, SessionError, SessionTx, Status, LAG_GIVE_UP,
+    SYNC_INFLIGHT_LIMIT, SYNC_INTERVAL,
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,10 +24,10 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// Idle heartbeat: keep the tunnel alive (and prove liveness to the client)
+/// even while the desktop is static.
 const HEARTBEAT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
-const LAG_WAIT: Duration = Duration::from_secs(10);
 
 fn pack(size: (u32, u32)) -> u64 {
     (u64::from(size.0) << 32) | u64::from(size.1)
@@ -61,7 +66,10 @@ where
     W: AsyncWrite + Unpin,
 {
     tracing::info!("VNC session established ({}x{}).", init.width, init.height);
-    let screen = Screen::new(init.width, init.height)?;
+    let mut screen = Screen::new(init.width, init.height)?;
+    // Only take the lossy JPEG path when the client announced image/jpeg in
+    // its handshake; everything else stays lossless PNG.
+    screen.set_jpeg_enabled(ctx.tx.caps().supports_jpeg());
     let size = Arc::new(AtomicU64::new(pack(screen.size())));
 
     let mut hello = messages::set_pixel_format(&settings.format);
@@ -140,24 +148,37 @@ async fn server_loop<R: AsyncRead + Unpin>(
     settings: VncSettings,
 ) -> Result<(), SessionError> {
     let mut last_flush: Option<Instant> = None;
+    let mut last_sync: Option<Instant> = None;
+    let mut pacer = FramePacer::new();
     loop {
         match decoder.read_message(&mut rd, &mut screen).await? {
             Message::Update { resized } => {
                 if let Some(t) = last_flush {
-                    tokio::time::sleep_until(t + FRAME_INTERVAL).await;
+                    tokio::time::sleep_until(t + pacer.interval()).await;
                 }
-                let frame = screen.display.flush();
-                if !frame.is_empty() {
-                    for ins in frame {
-                        tx.send(ins).await?;
-                    }
-                    tx.sync().await?;
+                if tx.flush_display(&mut screen.display).await? {
                     last_flush = Some(Instant::now());
-                    tokio::select! {
-                        r = tx.wait_lag(2) => r?,
-                        _ = tokio::time::sleep(LAG_WAIT) => {
-                            tracing::warn!("client did not acknowledge frames for {LAG_WAIT:?}; continuing");
-                        }
+                    // Sync on a cadence instead of every frame: the frames in
+                    // between stay in flight, so only the sync pays the ack round
+                    // trip. The lag valve rides the same cadence.
+                    if last_sync.is_none_or(|t| t.elapsed() >= SYNC_INTERVAL) {
+                        tx.sync().await?;
+                        last_sync = Some(Instant::now());
+                        // The lag valve's outcome is the pacer's congestion
+                        // signal: waiting means the client is falling behind,
+                        // so the flush spacing grows; clear checks shrink it
+                        // back. If the session is already tearing down
+                        // (client gone), wait_lag errors — treat that as
+                        // congested; the outer loop's cancelled branch ends
+                        // the session on the next iteration either way.
+                        let waited = tokio::select! {
+                            r = tx.wait_lag(SYNC_INFLIGHT_LIMIT) => r.unwrap_or(true),
+                            _ = tokio::time::sleep(LAG_GIVE_UP) => {
+                                tracing::warn!("client did not acknowledge frames for {LAG_GIVE_UP:?}; continuing");
+                                true
+                            }
+                        };
+                        pacer.note_lag_check(waited);
                     }
                 }
                 let (w, h) = screen.size();

@@ -1,10 +1,17 @@
 use crate::Rect;
 use base64::Engine;
-use guac_protocol::Instruction;
+use guac_protocol::{BinaryFrame, Instruction, Mime};
 
 /// Maximum decoded bytes per `blob` instruction. Must be a multiple of 3 so each
-/// chunk base64-encodes without padding: guacamole.js concatenates the chunks.
-pub const MAX_BLOB_BYTES: usize = 4095;
+/// chunk base64-encodes without padding: our client concatenates the chunks.
+///
+/// The binding constraint is our own protocol parser's element cap
+/// (`guac_protocol::limits::MAX_ELEMENT_LEN` = 65536 characters); cracamole
+/// owns both ends of the protocol, so the cap is ours to set rather than the
+/// C `GUAC_INSTRUCTION_MAX_LENGTH` value. A 48000-byte chunk base64-encodes
+/// to exactly 64000 characters (no padding, since 48000 is a multiple of 3),
+/// leaving 1536 characters of headroom under the cap for instruction framing.
+pub const MAX_BLOB_BYTES: usize = 48000;
 
 /// Largest width or height of the display in pixels. A client-chosen size must not be able to make
 /// the server allocate an arbitrarily large framebuffer (4096x4096 RGBA is 64 MiB).
@@ -14,6 +21,53 @@ pub const MAX_DIMENSION: u32 = 4096;
 /// SRC (0xC) maps to canvas `copy`, which browsers apply to the whole layer (it clears
 /// everything outside the drawn rect), wiping the rest of the terminal on every partial update.
 const COMP_OVER: &str = "14";
+
+/// Mimetype of the lossless PNG encoding, kept for text/line-art and small bands.
+const MIME_PNG: &str = "image/png";
+/// Mimetype of the lossy JPEG encoding used for large, colourful (photo/video) bands.
+const MIME_JPEG: &str = "image/jpeg";
+
+/// A dirty band is encoded as lossy JPEG only when it clears *both* gates below:
+///
+/// 1. **Area**: the band has at least `JPEG_MIN_PIXELS` pixels. Small bands (a text
+///    row, a cursor blink, a thin UI strip) stay lossless PNG: they are cheap to
+///    encode and JPEG's block artefacts would be visible on small glyphs.
+/// 2. **Colourfulness**: at least `JPEG_COLOR_FRACTION` per cent of the band's
+///    sampled pixels are "visibly colourful" (see [`prefers_jpeg`]). Flat, low
+///    saturation content — terminal text, line art, monochrome UI — stays PNG so
+///    edges stay sharp; photos, video and gradients are colourful and take the
+///    JPEG path, where bitrate and CPU are far lower than PNG.
+///
+/// The thresholds are deliberately conservative so the common terminal case never
+/// regresses to lossy; tune them together with the Phase 0 measurements.
+///
+/// The area gate is set above the largest dirty band the test-suite asserts on
+/// pixel-exactly (an 80x70 ZRLE fixture, 5600 px): real photo/video updates on
+/// RDP/VNC are far bigger than 128x128, while text rows, cursors and small
+/// tiles stay lossless.
+const JPEG_MIN_PIXELS: u32 = 128 * 128;
+/// Per-pixel channel spread (`max - min` of R/G/B) at or above which a pixel
+/// counts as colourful. Grey (R=G=B) scores 0; a clearly tinted pixel scores high.
+const JPEG_CHROMA_MIN: u8 = 24;
+/// Percent (0-100) of sampled pixels that must be colourful to choose JPEG.
+const JPEG_COLOR_FRACTION: u8 = 10;
+/// The colourfulness probe samples the band on a grid with at most this many
+/// samples per axis, so the heuristic cost stays bounded for huge bands.
+const JPEG_SAMPLE_SIDE: u32 = 64;
+/// JPEG quality (1-100). 80 balances size and artefacts for remote-desktop imagery.
+const JPEG_QUALITY: u8 = 80;
+
+/// One unit of [`Display::flush_binary`] output: the binary-channel
+/// equivalent of whatever [`Display::flush`] would have emitted.
+#[derive(Debug)]
+pub enum FlushItem {
+    /// Layer 0 resize. The text channel emits this as a `size`
+    /// instruction; the binary channel keeps it textual (control
+    /// instructions never take the binary path).
+    Size(u32, u32),
+    /// One encoded dirty band, ready for the binary channel.
+    Frame(BinaryFrame),
+}
 
 /// A single opaque layer (layer 0) backed by an RGBA framebuffer.
 ///
@@ -27,6 +81,12 @@ pub struct Display {
     spans: Vec<Option<(u32, u32)>>,
     size_dirty: bool,
     next_stream: u32,
+    /// Whether the connected client announced `image/jpeg` support (see
+    /// [`ClientCaps::supports_jpeg`][guac_session::ClientCaps::supports_jpeg]
+    /// — the plugin wiring lives there; `guac-display` stays a plain library).
+    /// Off by default: a Display that nobody configured must never emit a
+    /// format the client did not ask for, so the safe failure mode is PNG.
+    jpeg_enabled: bool,
 }
 
 impl Display {
@@ -39,9 +99,23 @@ impl Display {
             spans: vec![None; h as usize],
             size_dirty: true,
             next_stream: 0,
+            jpeg_enabled: false,
         };
         d.mark_dirty(Rect::new(0, 0, w, h));
         d
+    }
+
+    /// Allow (or forbid) the lossy JPEG path. Plugins call this once after
+    /// construction with whether the client's handshake announced
+    /// `image/jpeg`; until then — and for any Display built directly by tests
+    /// that do not opt in — every band stays lossless PNG.
+    pub fn set_jpeg_enabled(&mut self, enabled: bool) {
+        self.jpeg_enabled = enabled;
+    }
+
+    /// Whether the lossy JPEG path is allowed (see [`set_jpeg_enabled`]).
+    pub fn jpeg_enabled(&self) -> bool {
+        self.jpeg_enabled
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -119,26 +193,65 @@ impl Display {
         }
     }
 
+    /// Write a horizontal run of RGBA pixels into row `y` starting at column `x`,
+    /// without marking dirty (callers mark the enclosing rect once).
+    ///
+    /// `src` holds `n * 4` bytes (RGBA, row-major). The run is copied with a single
+    /// `copy_from_slice` per row instead of one `put_pixel_raw` per pixel. Every
+    /// alpha byte is forced to 255 because the framebuffer is opaque; columns past
+    /// the right edge and rows past the bottom are dropped.
+    pub fn put_row_raw(&mut self, x: u32, y: u32, src: &[u8]) {
+        debug_assert!(
+            src.len().is_multiple_of(4),
+            "row source must be whole RGBA pixels"
+        );
+        if y >= self.h {
+            return;
+        }
+        let n = (src.len() / 4).min(self.w.saturating_sub(x) as usize);
+        if n == 0 {
+            return;
+        }
+        let len = n * 4;
+        let dst = ((y * self.w + x) * 4) as usize;
+        self.fb[dst..dst + len].copy_from_slice(&src[..len]);
+        for chunk in self.fb[dst..dst + len].as_chunks_mut::<4>().0 {
+            chunk[3] = 255;
+        }
+    }
+
     /// Copy a region within the framebuffer (handles overlap) and mark the destination dirty.
     pub fn copy_within(&mut self, src: Rect, dx: i32, dy: i32) {
         let src = src.clip_to(self.w, self.h);
         if src.is_empty() {
             return;
         }
+        let src_w4 = (src.w * 4) as usize;
+        // Snapshot the source rows first: the destination may overlap the source
+        // (that is the whole point of a scroll), and copying through this compact
+        // buffer gives the same overlap safety as a memmove / `[u8]::copy_within`
+        // without reasoning about per-row copy direction.
         let mut tmp = Vec::with_capacity((src.w * src.h * 4) as usize);
         for y in src.y as u32..src.y as u32 + src.h {
             let o = ((y * self.w + src.x as u32) * 4) as usize;
-            tmp.extend_from_slice(&self.fb[o..o + (src.w * 4) as usize]);
+            tmp.extend_from_slice(&self.fb[o..o + src_w4]);
         }
+        // Blit the snapshot back one row at a time, clipped to the framebuffer.
         let dst = Rect::new(dx, dy, src.w, src.h);
-        for row in 0..src.h as i32 {
-            for col in 0..src.w as i32 {
-                let (tx, ty) = (dx + col, dy + row);
-                if tx >= 0 && ty >= 0 && (tx as u32) < self.w && (ty as u32) < self.h {
-                    let so = ((row as u32 * src.w + col as u32) * 4) as usize;
-                    let d = ((ty as u32 * self.w + tx as u32) * 4) as usize;
-                    self.fb[d..d + 4].copy_from_slice(&tmp[so..so + 4]);
+        let x0 = dx.max(0);
+        let x1 = dx.saturating_add(src.w as i32).min(self.w as i32);
+        if x0 < x1 {
+            let col0 = (x0 - dx) as usize;
+            let ncols = (x1 - x0) as usize;
+            for row in 0..src.h as i32 {
+                let ty = dy + row;
+                if ty < 0 || ty as u32 >= self.h {
+                    continue;
                 }
+                let tmp_start = row as usize * src_w4 + col0 * 4;
+                let dst_start = ((ty as u32 * self.w + x0 as u32) * 4) as usize;
+                self.fb[dst_start..dst_start + ncols * 4]
+                    .copy_from_slice(&tmp[tmp_start..tmp_start + ncols * 4]);
             }
         }
         self.mark_dirty(dst);
@@ -190,6 +303,61 @@ impl Display {
         out
     }
 
+    /// Encode a dirty band as a baseline JPEG (lossy). The band is gathered into a
+    /// contiguous RGBA buffer row by row; the encoder ignores the alpha channel.
+    fn encode_jpeg(&self, r: Rect) -> Vec<u8> {
+        debug_assert!(r.w <= u16::MAX as u32 && r.h <= u16::MAX as u32);
+        let mut rgba = Vec::with_capacity((r.w * r.h * 4) as usize);
+        for y in r.y as u32..r.y as u32 + r.h {
+            let o = ((y * self.w + r.x as u32) * 4) as usize;
+            rgba.extend_from_slice(&self.fb[o..o + (r.w * 4) as usize]);
+        }
+        let mut out = vec![];
+        jpeg_encoder::Encoder::new(&mut out, JPEG_QUALITY)
+            .encode(&rgba, r.w as u16, r.h as u16, jpeg_encoder::ColorType::Rgba)
+            .expect("jpeg encode");
+        out
+    }
+
+    /// Decide whether a dirty band should use the lossy JPEG encoding.
+    ///
+    /// Returns `true` only when the client announced JPEG support
+    /// ([`set_jpeg_enabled`]), the band is both large (`>= JPEG_MIN_PIXELS`)
+    /// and colourful enough: at least `JPEG_COLOR_FRACTION` per cent of the
+    /// pixels sampled on a bounded grid are "visibly colourful", i.e. their
+    /// R/G/B channel spread (`max - min`) is at least `JPEG_CHROMA_MIN`.
+    /// Grey/monochrome content scores a spread of 0, so terminal text and line
+    /// art always stay lossless PNG; photos, video and gradients are colourful
+    /// and switch to JPEG.
+    fn prefers_jpeg(&self, r: Rect) -> bool {
+        if !self.jpeg_enabled {
+            return false;
+        }
+        if r.w.saturating_mul(r.h) < JPEG_MIN_PIXELS {
+            return false;
+        }
+        let step_x = (r.w / JPEG_SAMPLE_SIDE).max(1);
+        let step_y = (r.h / JPEG_SAMPLE_SIDE).max(1);
+        let (x0, y0) = (r.x as u32, r.y as u32);
+        let (x1, y1) = (x0 + r.w, y0 + r.h);
+        let mut colourful = 0usize;
+        let mut total = 0usize;
+        let mut y = y0;
+        while y < y1 {
+            let mut x = x0;
+            while x < x1 {
+                let o = ((y * self.w + x) * 4) as usize;
+                let (rr, gg, bb) = (self.fb[o], self.fb[o + 1], self.fb[o + 2]);
+                let chroma = rr.max(gg).max(bb) - rr.min(gg).min(bb);
+                colourful += usize::from(chroma >= JPEG_CHROMA_MIN);
+                total += 1;
+                x += step_x;
+            }
+            y += step_y;
+        }
+        total > 0 && colourful * 100 >= usize::from(JPEG_COLOR_FRACTION) * total
+    }
+
     /// Emit instructions for everything dirty, then clear dirty state.
     /// Returns an empty vec when nothing changed.
     pub fn flush(&mut self) -> Vec<Instruction> {
@@ -202,7 +370,14 @@ impl Display {
             self.size_dirty = false;
         }
         for band in self.dirty_bands() {
-            let png = self.encode_png(band);
+            // Adaptive encoding: large colourful bands (photos/video) go lossy
+            // JPEG for a big bitrate/CPU win; small or low-saturation bands
+            // (text, line art) stay lossless PNG so glyphs remain sharp.
+            let (mimetype, data) = if self.prefers_jpeg(band) {
+                (MIME_JPEG, self.encode_jpeg(band))
+            } else {
+                (MIME_PNG, self.encode_png(band))
+            };
             let id = self.next_stream.to_string();
             self.next_stream = (self.next_stream + 1) % 0x7FFF_FFFF;
             out.push(Instruction::new(
@@ -211,12 +386,12 @@ impl Display {
                     id.clone(),
                     COMP_OVER.to_string(),
                     "0".to_string(),
-                    "image/png".to_string(),
+                    mimetype.to_string(),
                     band.x.to_string(),
                     band.y.to_string(),
                 ],
             ));
-            for chunk in png.chunks(MAX_BLOB_BYTES) {
+            for chunk in data.chunks(MAX_BLOB_BYTES) {
                 out.push(Instruction::new(
                     "blob",
                     [
@@ -229,5 +404,256 @@ impl Display {
         }
         self.spans.fill(None);
         out
+    }
+
+    /// Emit binary frames for everything dirty, then clear dirty state.
+    /// Returns an empty vec when nothing changed.
+    ///
+    /// Same band computation, same adaptive PNG/JPEG choice and same dirty
+    /// clearing as [`flush`], but each band becomes a single
+    /// [`BinaryFrame`] carrying the raw encoded bytes instead of an
+    /// `img`+`blob`…+`end` instruction sequence with base64 payloads. The
+    /// caller decides which channel to use (only clients that announced the
+    /// `binary` handshake instruction may receive frames).
+    pub fn flush_binary(&mut self) -> Vec<FlushItem> {
+        let mut out = vec![];
+        if self.size_dirty {
+            out.push(FlushItem::Size(self.w, self.h));
+            self.size_dirty = false;
+        }
+        for band in self.dirty_bands() {
+            let (mime, data) = if self.prefers_jpeg(band) {
+                (Mime::Jpeg, self.encode_jpeg(band))
+            } else {
+                (Mime::Png, self.encode_png(band))
+            };
+            let stream = self.next_stream;
+            self.next_stream = (self.next_stream + 1) % 0x7FFF_FFFF;
+            out.push(FlushItem::Frame(BinaryFrame {
+                stream,
+                x: band.x,
+                y: band.y,
+                mime,
+                data,
+            }));
+        }
+        self.spans.fill(None);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fill `[0,w)x[0,h)` with saturated primaries so every pixel is "colourful".
+    fn fill_colourful(d: &mut Display, w: u32, h: u32) {
+        for y in 0..h {
+            for x in 0..w {
+                let c = match (x + y) % 3 {
+                    0 => [255, 0, 0, 255],
+                    1 => [0, 255, 0, 255],
+                    _ => [0, 0, 255, 255],
+                };
+                d.put_pixel_raw(x, y, c);
+            }
+        }
+    }
+
+    #[test]
+    fn small_band_stays_png_even_when_colourful() {
+        let mut d = Display::new(200, 200);
+        d.set_jpeg_enabled(true);
+        fill_colourful(&mut d, 200, 200);
+        // 32x32 = 1024 px is below JPEG_MIN_PIXELS, so the area gate wins.
+        assert!(!d.prefers_jpeg(Rect::new(0, 0, 32, 32)));
+        // The boundary: 127x128 = 16256 px is still below the 16384 threshold.
+        assert!(!d.prefers_jpeg(Rect::new(0, 0, 127, 128)));
+        // 128x128 = 16384 px meets the area gate and is fully colourful -> JPEG.
+        assert!(d.prefers_jpeg(Rect::new(0, 0, 128, 128)));
+    }
+
+    #[test]
+    fn large_monochrome_band_stays_png() {
+        let mut d = Display::new(128, 128);
+        d.set_jpeg_enabled(true);
+        d.fill_rect(Rect::new(0, 0, 128, 128), [128, 128, 128, 255]);
+        // Grey has zero channel spread, so the colourfulness gate keeps it PNG.
+        assert!(!d.prefers_jpeg(Rect::new(0, 0, 128, 128)));
+    }
+
+    #[test]
+    fn large_colourful_band_uses_jpeg() {
+        let mut d = Display::new(128, 128);
+        d.set_jpeg_enabled(true);
+        fill_colourful(&mut d, 128, 128);
+        assert!(d.prefers_jpeg(Rect::new(0, 0, 128, 128)));
+    }
+
+    #[test]
+    fn sparse_colour_in_a_large_band_stays_png() {
+        let mut d = Display::new(128, 128);
+        d.set_jpeg_enabled(true);
+        d.fill_rect(Rect::new(0, 0, 128, 128), [128, 128, 128, 255]);
+        // A small red patch covers ~1.6% of the band, under the 10% threshold.
+        d.fill_rect(Rect::new(0, 0, 16, 16), [255, 0, 0, 255]);
+        assert!(!d.prefers_jpeg(Rect::new(0, 0, 128, 128)));
+    }
+
+    #[test]
+    fn jpeg_gate_follows_the_client_capability() {
+        // Default (a client that announced nothing): even a huge, fully
+        // colourful band stays lossless PNG — flush() must never emit a format
+        // the client did not ask for.
+        let mut d = Display::new(256, 256);
+        assert!(!d.jpeg_enabled());
+        fill_colourful(&mut d, 256, 256);
+        let mimes: Vec<_> = d
+            .flush()
+            .into_iter()
+            .filter(|i| i.opcode == "img")
+            .map(|i| i.args[3].clone())
+            .collect();
+        assert_eq!(mimes, vec!["image/png".to_string()]);
+        // The plugin enabling the gate after a `image/jpeg` handshake claim:
+        // the same band now takes the JPEG path.
+        d.set_jpeg_enabled(true);
+        d.mark_dirty(Rect::new(0, 0, 256, 256));
+        let mimes: Vec<_> = d
+            .flush()
+            .into_iter()
+            .filter(|i| i.opcode == "img")
+            .map(|i| i.args[3].clone())
+            .collect();
+        assert_eq!(mimes, vec!["image/jpeg".to_string()]);
+    }
+
+    #[test]
+    fn encode_jpeg_produces_a_jpeg_stream() {
+        let mut d = Display::new(64, 64);
+        fill_colourful(&mut d, 64, 64);
+        let jpg = d.encode_jpeg(Rect::new(0, 0, 64, 64));
+        assert!(jpg.len() > 2, "jpeg output must not be empty");
+        // JPEG starts with the SOI marker and ends with EOI.
+        assert_eq!(&jpg[..2], &[0xFF, 0xD8], "missing SOI marker");
+        assert_eq!(&jpg[jpg.len() - 2..], &[0xFF, 0xD9], "missing EOI marker");
+    }
+
+    #[test]
+    fn flush_binary_emits_one_frame_per_band_and_clears_dirty() {
+        let mut d = Display::new(64, 32);
+        // First flush: size + one full-screen band.
+        let items = d.flush_binary();
+        assert!(matches!(items[0], FlushItem::Size(64, 32)));
+        let frames: Vec<_> = items[1..]
+            .iter()
+            .map(|i| match i {
+                FlushItem::Frame(f) => f,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].x, 0);
+        assert_eq!(frames[0].y, 0);
+        assert_eq!(frames[0].mime, Mime::Png);
+        // A PNG signature: the frame carries raw encoded bytes, not base64.
+        assert_eq!(&frames[0].data[..4], &[0x89, b'P', b'N', b'G']);
+        // Dirty state cleared: a second flush emits nothing.
+        assert!(d.flush_binary().is_empty());
+        // A fresh dirty band gets the next stream id.
+        d.fill_rect(Rect::new(0, 0, 8, 8), [1, 2, 3, 255]);
+        let items = d.flush_binary();
+        assert_eq!(items.len(), 1);
+        match &items[0] {
+            FlushItem::Frame(f) => {
+                assert_eq!(f.stream, 1);
+                assert_eq!(f.x, 0);
+                assert_eq!(f.y, 0);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn flush_binary_matches_flush_band_geometry() {
+        let mut a = Display::new(100, 50);
+        let mut b = Display::new(100, 50);
+        a.fill_rect(Rect::new(10, 5, 30, 20), [9, 9, 9, 255]);
+        b.fill_rect(Rect::new(10, 5, 30, 20), [9, 9, 9, 255]);
+        let text = a.flush();
+        let binary = b.flush_binary();
+        // size + img + blob(s) + end  vs  size + frame(s)
+        let text_bands: Vec<_> = text
+            .iter()
+            .filter(|i| i.opcode == "img")
+            .map(|i| (i.args[4].clone(), i.args[5].clone()))
+            .collect();
+        let bin_bands: Vec<_> = binary
+            .iter()
+            .filter_map(|i| match i {
+                FlushItem::Frame(f) => Some((f.x.to_string(), f.y.to_string())),
+                FlushItem::Size(..) => None,
+            })
+            .collect();
+        assert_eq!(text_bands, bin_bands);
+        // The size instruction and the size item agree.
+        assert_eq!(text[0].opcode, "size");
+        assert!(matches!(binary[0], FlushItem::Size(100, 50)));
+    }
+
+    #[test]
+    fn flush_binary_jpeg_gate_follows_the_capability() {
+        let mut d = Display::new(256, 256);
+        fill_colourful(&mut d, 256, 256);
+        let mimes: Vec<_> = d
+            .flush_binary()
+            .iter()
+            .filter_map(|i| match i {
+                FlushItem::Frame(f) => Some(f.mime),
+                FlushItem::Size(..) => None,
+            })
+            .collect();
+        // Default (no JPEG capability): lossless PNG only.
+        assert_eq!(mimes, vec![Mime::Png]);
+        d.set_jpeg_enabled(true);
+        d.mark_dirty(Rect::new(0, 0, 256, 256));
+        let mimes: Vec<_> = d
+            .flush_binary()
+            .iter()
+            .filter_map(|i| match i {
+                FlushItem::Frame(f) => Some(f.mime),
+                FlushItem::Size(..) => None,
+            })
+            .collect();
+        assert_eq!(mimes, vec![Mime::Jpeg]);
+    }
+
+    #[test]
+    fn put_row_raw_writes_a_row_and_forces_opaque_alpha() {
+        let mut d = Display::new(8, 4);
+        let src = [
+            10, 20, 30, 7, // alpha must be forced to 255
+            40, 50, 60, 200,
+        ];
+        d.put_row_raw(2, 1, &src);
+        assert_eq!(d.pixel(2, 1), Some([10, 20, 30, 255]));
+        assert_eq!(d.pixel(3, 1), Some([40, 50, 60, 255]));
+        // Untouched pixels stay as initialised.
+        assert_eq!(d.pixel(0, 1), Some([0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn put_row_raw_clips_to_the_framebuffer() {
+        let mut d = Display::new(4, 2);
+        // A 6-pixel run starting at x=1 on a 4-wide framebuffer: only the
+        // first 3 pixels fit (columns 1..3), the rest clip.
+        let src: Vec<u8> = (0..6u8).flat_map(|i| [i, i, i, 255]).collect();
+        d.put_row_raw(1, 0, &src);
+        assert_eq!(d.pixel(1, 0), Some([0, 0, 0, 255]));
+        assert_eq!(d.pixel(2, 0), Some([1, 1, 1, 255]));
+        assert_eq!(d.pixel(3, 0), Some([2, 2, 2, 255]));
+        assert_eq!(d.pixel(0, 0), Some([0, 0, 0, 0]));
+        // A row past the bottom is dropped without panicking.
+        d.put_row_raw(0, 5, &src);
     }
 }

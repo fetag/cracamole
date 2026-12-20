@@ -205,7 +205,10 @@ where
             Err(_) => return Err("timed out waiting for \"select\"".to_string()),
             Ok(Err(e)) => return Err(format!("error reading \"select\": {e}")),
             Ok(Ok(None)) => return Err("connection closed before \"select\"".to_string()),
-            Ok(Ok(Some(i))) => i,
+            Ok(Ok(Some(guac_session::SessionInput::Instruction(i)))) => i,
+            Ok(Ok(Some(guac_session::SessionInput::Binary(_)))) => {
+                return Err("binary frame before \"select\"".to_string())
+            }
         };
         if select.opcode != "select" {
             return Err(format!("expected \"select\", got \"{}\"", select.opcode));

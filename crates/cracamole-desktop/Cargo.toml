@@ -26,6 +26,9 @@ serde_json = "1"
 sha2 = "0.11"
 tempfile = "3"
 png = "0.18"
+# Decode server JPEG bands (large colourful RDP/VNC updates); no default
+# features keeps rayon out of the dependency graph.
+jpeg-decoder = { version = "0.3", default-features = false, features = ["platform_independent"] }
 tokio.workspace = true
 tokio-util = "0.7"
 zeroize = "1"

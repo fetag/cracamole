@@ -201,14 +201,18 @@ impl Decoder {
     ) -> Result<(), SessionError> {
         let bpp = self.format.bytes();
         let mut row = vec![0u8; r.w as usize * bpp];
+        // Reusable RGBA scratch: pixels are still converted one at a time (the
+        // wire format is per-pixel), but the framebuffer receives one memcpy
+        // per row instead of one write per pixel.
+        let mut rgba_row = vec![0u8; r.w as usize * 4];
         for dy in 0..r.h {
             rd.read_exact(&mut row).await.map_err(lost)?;
             for (dx, px) in row.chunks_exact(bpp).enumerate() {
                 let rgba = self.format.to_rgba(self.format.read(px, bpp));
-                screen
-                    .display
-                    .put_pixel_raw(r.x + dx as u32, r.y + dy, rgba);
+                let o = dx * 4;
+                rgba_row[o..o + 4].copy_from_slice(&rgba);
             }
+            screen.display.put_row_raw(r.x, r.y + dy, &rgba_row);
         }
         screen.display.mark_dirty(r.rect());
         Ok(())

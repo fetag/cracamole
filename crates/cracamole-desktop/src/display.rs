@@ -1,6 +1,6 @@
 //! 解碼伺服器輸出的主圖層更新，並限制遠端資料的記憶體消耗。
 use base64::{engine::general_purpose::STANDARD, Engine};
-use guac_protocol::Instruction;
+use guac_protocol::{BinaryFrame, Instruction, Mime};
 use std::{collections::HashMap, io::Cursor};
 
 const MAX_DIMENSION: usize = 4096;
@@ -10,6 +10,7 @@ const MAX_ENCODED_BYTES: usize = 64 * 1024 * 1024;
 struct ImageStream {
     x: usize,
     y: usize,
+    mimetype: String,
     bytes: Vec<u8>,
 }
 
@@ -66,7 +67,11 @@ impl Display {
                 Ok(true)
             }
             "img" => {
-                if args.len() != 6 || args[1] != "14" || args[2] != "0" || args[3] != "image/png" {
+                if args.len() != 6
+                    || args[1] != "14"
+                    || args[2] != "0"
+                    || (args[3] != "image/png" && args[3] != "image/jpeg")
+                {
                     return Err("unsupported image");
                 }
                 if self.streams.len() >= MAX_STREAMS || self.streams.contains_key(&args[0]) {
@@ -77,6 +82,7 @@ impl Display {
                     ImageStream {
                         x: number(4)?,
                         y: number(5)?,
+                        mimetype: args[3].clone(),
                         bytes: Vec::new(),
                     },
                 );
@@ -126,30 +132,45 @@ impl Display {
         }
     }
 
+    /// Apply one binary-channel frame (the equivalent of an
+    /// `img`+`blob`…+`end` sequence): decode the raw PNG/JPEG bytes and
+    /// blit onto the screen at the frame's position. The encoded size is
+    /// checked against the same budget as the text channel before decoding.
+    pub fn apply_frame(&mut self, frame: &BinaryFrame) -> Result<bool, &'static str> {
+        if frame.data.len() > MAX_ENCODED_BYTES.saturating_sub(self.stream_bytes) {
+            return Err("image data limit exceeded");
+        }
+        let mimetype = match frame.mime {
+            Mime::Png => "image/png",
+            Mime::Jpeg => "image/jpeg",
+        };
+        let x = usize::try_from(frame.x).map_err(|_| "invalid image position")?;
+        let y = usize::try_from(frame.y).map_err(|_| "invalid image position")?;
+        let stream = ImageStream {
+            x,
+            y,
+            mimetype: mimetype.to_string(),
+            bytes: frame.data.clone(),
+        };
+        self.blit(stream)?;
+        Ok(true)
+    }
+
     fn blit(&mut self, stream: ImageStream) -> Result<(), &'static str> {
-        let decoder = png::Decoder::new(Cursor::new(stream.bytes));
-        let mut reader = decoder.read_info().map_err(|_| "invalid png")?;
-        let info = reader.info();
-        let (width, height) = (info.width as usize, info.height as usize);
+        let (width, height, rgba) = if stream.mimetype == "image/jpeg" {
+            self.decode_jpeg(&stream)?
+        } else {
+            self.decode_png(&stream)?
+        };
         if width == 0
             || height == 0
             || width > MAX_DIMENSION
             || height > MAX_DIMENSION
             || stream.x.checked_add(width).is_none_or(|x| x > self.width)
             || stream.y.checked_add(height).is_none_or(|y| y > self.height)
-            || info.color_type != png::ColorType::Rgba
-            || info.bit_depth != png::BitDepth::Eight
         {
-            return Err("invalid image dimensions or format");
+            return Err("invalid image dimensions");
         }
-        let size = reader.output_buffer_size().ok_or("invalid png buffer")?;
-        if size != width * height * 4 {
-            return Err("invalid png buffer");
-        }
-        let mut rgba = vec![0; size];
-        reader
-            .next_frame(&mut rgba)
-            .map_err(|_| "invalid png frame")?;
         for y in 0..height {
             for x in 0..width {
                 let source = (y * width + x) * 4;
@@ -169,5 +190,50 @@ impl Display {
             }
         }
         Ok(())
+    }
+
+    /// Decode a lossless PNG band. The server always writes 8-bit RGBA.
+    fn decode_png(&self, stream: &ImageStream) -> Result<(usize, usize, Vec<u8>), &'static str> {
+        let decoder = png::Decoder::new(Cursor::new(&stream.bytes));
+        let mut reader = decoder.read_info().map_err(|_| "invalid png")?;
+        let info = reader.info();
+        let (width, height) = (info.width as usize, info.height as usize);
+        if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+            return Err("invalid png format");
+        }
+        let size = reader.output_buffer_size().ok_or("invalid png buffer")?;
+        if size != width * height * 4 {
+            return Err("invalid png buffer");
+        }
+        let mut rgba = vec![0; size];
+        reader
+            .next_frame(&mut rgba)
+            .map_err(|_| "invalid png frame")?;
+        Ok((width, height, rgba))
+    }
+
+    /// Decode a lossy JPEG band into RGBA. JPEG carries no alpha channel, so
+    /// every pixel comes out fully opaque; lossy compression means pixels only
+    /// approximate the server's framebuffer, which callers must tolerate.
+    fn decode_jpeg(&self, stream: &ImageStream) -> Result<(usize, usize, Vec<u8>), &'static str> {
+        let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(&stream.bytes));
+        decoder.read_info().map_err(|_| "invalid jpeg")?;
+        let info = decoder.info().ok_or("invalid jpeg")?;
+        let (width, height) = (info.width as usize, info.height as usize);
+        if width == 0 || height == 0 {
+            return Err("invalid jpeg dimensions");
+        }
+        // jpeg-decoder's default output is RGB24.
+        let rgb = decoder.decode().map_err(|_| "invalid jpeg frame")?;
+        if rgb.len() != width * height * 3 {
+            return Err("invalid jpeg buffer");
+        }
+        let rgba = rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|px| [px[0], px[1], px[2], 255])
+            .collect();
+        Ok((width, height, rgba))
     }
 }

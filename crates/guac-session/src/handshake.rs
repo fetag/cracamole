@@ -1,3 +1,4 @@
+use crate::reader::SessionInput;
 use crate::{InstructionReader, Params, SessionError};
 use guac_protocol::{Instruction, ProtocolVersion};
 use std::time::Duration;
@@ -16,6 +17,12 @@ pub struct ClientCaps {
     pub video: Vec<String>,
     pub image: Vec<String>,
     pub timezone: Option<String>,
+    /// The client sent the `binary` handshake instruction: image frames may
+    /// take the binary channel (raw PNG/JPEG bytes as single units) instead
+    /// of `img`/`blob`/`end` text instructions. Off by default — a client
+    /// that said nothing gets the text channel, which every Guacamole client
+    /// understands.
+    pub binary_frames: bool,
 }
 
 impl Default for ClientCaps {
@@ -28,7 +35,18 @@ impl Default for ClientCaps {
             video: vec![],
             image: vec![],
             timezone: None,
+            binary_frames: false,
         }
+    }
+}
+
+impl ClientCaps {
+    /// Whether the client announced `image/jpeg` support in its handshake
+    /// (`image` instruction). The display layer only takes the lossy JPEG path
+    /// when this is true; every other client — including one that announced
+    /// nothing — gets lossless PNG, which every Guacamole client understands.
+    pub fn supports_jpeg(&self) -> bool {
+        self.image.iter().any(|format| format == "image/jpeg")
     }
 }
 
@@ -66,7 +84,17 @@ where
     let connect = loop {
         let ins = match tokio::time::timeout(timeout, reader.read()).await {
             Err(_) => return Err(SessionError::Timeout),
-            Ok(r) => r?.ok_or(SessionError::Closed)?,
+            Ok(r) => match r?.ok_or(SessionError::Closed)? {
+                SessionInput::Instruction(ins) => ins,
+                // The binary channel is negotiated by the `binary`
+                // instruction below; a frame before that is a protocol
+                // violation, not something to silently accept.
+                SessionInput::Binary(_) => {
+                    return Err(SessionError::Handshake(
+                        "binary frame before handshake completed".into(),
+                    ))
+                }
+            },
         };
         let num = |i: usize| ins.args.get(i).and_then(|s| s.parse::<u32>().ok());
         match ins.opcode.as_str() {
@@ -83,6 +111,10 @@ where
             "audio" => caps.audio = ins.args,
             "video" => caps.video = ins.args,
             "image" => caps.image = ins.args,
+            // Presence of the `binary` instruction opts the client into the
+            // binary frame channel; arguments are unused (the channel has a
+            // single format version).
+            "binary" => caps.binary_frames = true,
             "timezone" => caps.timezone = ins.args.into_iter().next().filter(|s| !s.is_empty()),
             // Other handshake-time instructions (e.g. "name") are accepted and ignored.
             other => tracing::debug!(opcode = other, "ignoring handshake instruction"),

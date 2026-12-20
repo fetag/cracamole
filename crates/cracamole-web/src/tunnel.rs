@@ -8,8 +8,8 @@ use axum::{
     response::Response,
 };
 use futures_util::SinkExt;
-use guac_protocol::{Instruction, Parser};
-use guac_session::InstructionReader;
+use guac_protocol::{Instruction, Parser, MAX_BINARY_FRAME_BYTES};
+use guac_session::{InstructionReader, SessionInput};
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -52,6 +52,12 @@ pub struct Size {
     height: u32,
     #[serde(default = "dpi")]
     dpi: u32,
+    /// `?binary=1` opts the browser into the binary frame channel: image
+    /// bands arrive as WebSocket binary messages (raw PNG/JPEG bytes)
+    /// instead of `img`/`blob`/`end` text instructions. Any other value
+    /// (or absence) keeps the text channel, which every client understands.
+    #[serde(default)]
+    binary: Option<u8>,
 }
 fn width() -> u32 {
     1024
@@ -61,6 +67,12 @@ fn height() -> u32 {
 }
 fn dpi() -> u32 {
     96
+}
+
+impl Size {
+    fn wants_binary(&self) -> bool {
+        self.binary == Some(1)
+    }
 }
 
 pub async fn upgrade(
@@ -98,7 +110,15 @@ pub async fn upgrade(
         .write_buffer_size(0)
         .max_message_size(64 * 1024)
         .max_frame_size(64 * 1024)
-        .max_write_buffer_size(128 * 1024)
+        // tungstenite rejects a single message whose length exceeds
+        // `max_write_buffer_size` *before* attempting to write it, so this
+        // must be at least the largest legitimate binary frame
+        // (guac-protocol's `MAX_BINARY_FRAME_BYTES`) plus a margin for the
+        // WebSocket frame header. The receive limits above stay at 64 KiB:
+        // the browser→server direction carries only small control text and
+        // binary messages are rejected. A stalled browser is still bounded by
+        // the 5-second send timeout in `send_binary`/`send`, not by this cap.
+        .max_write_buffer_size(MAX_BINARY_FRAME_BYTES + 64 * 1024)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
             let started = std::time::Instant::now();
@@ -142,6 +162,10 @@ async fn connect(
         .read()
         .await
         .map_err(|e| e.to_string())?
+        .and_then(|unit| match unit {
+            SessionInput::Instruction(i) => Some(i),
+            SessionInput::Binary(_) => None,
+        })
         .ok_or("backend closed")?;
     if args.opcode != "args" || args.args.is_empty() {
         return Err("backend did not advertise args".into());
@@ -157,8 +181,12 @@ async fn connect(
         ),
         Instruction::new("audio", Vec::<String>::new()),
         Instruction::new("video", Vec::<String>::new()),
-        Instruction::new("image", ["image/png"]),
+        Instruction::new("image", ["image/png", "image/jpeg"]),
     ];
+    if size.wants_binary() {
+        // Opt the backend into the binary frame channel for this session.
+        instructions.push(Instruction::new("binary", Vec::<String>::new()));
+    }
     let mut values = vec![args.args[0].clone()];
     values.extend(
         args.args[1..]
@@ -176,6 +204,10 @@ async fn connect(
         .read()
         .await
         .map_err(|e| e.to_string())?
+        .and_then(|unit| match unit {
+            SessionInput::Instruction(i) => Some(i),
+            SessionInput::Binary(_) => None,
+        })
         .ok_or("backend closed before ready")?;
     if ready.opcode != "ready" || ready.args.len() != 1 {
         return Err("backend did not acknowledge connection".into());
@@ -188,6 +220,19 @@ async fn send(socket: &mut WebSocket, instruction: Instruction) -> Result<(), St
     tokio::time::timeout(
         Duration::from_secs(5),
         socket.send(Message::Text(text.into())),
+    )
+    .await
+    .map_err(|_| "browser write timeout".to_string())?
+    .map_err(|e| e.to_string())
+}
+
+/// Send one binary image frame: the 17-byte frame header plus the raw
+/// encoded bytes, as a single WebSocket binary message. The browser's
+/// tunnel parses the header and draws the band; no base64 anywhere.
+async fn send_binary(socket: &mut WebSocket, payload: Vec<u8>) -> Result<(), String> {
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        socket.send(Message::Binary(payload.into())),
     )
     .await
     .map_err(|_| "browser write timeout".to_string())?
@@ -211,11 +256,18 @@ async fn bridge(
             _=cancel.cancelled()=>break,
             _=shutdown.cancelled()=>break,
             _=&mut expiry=>break,
-            instruction=reader.read()=>{
-                let Some(instruction)=instruction.map_err(|e|e.to_string())? else {break};
-                let closed=instruction.opcode=="disconnect";
-                send(&mut socket,instruction).await?;
-                if closed {break}
+            unit=reader.read()=>{
+                let Some(unit)=unit.map_err(|e|e.to_string())? else {break};
+                match unit {
+                    SessionInput::Instruction(instruction)=>{
+                        let closed=instruction.opcode=="disconnect";
+                        send(&mut socket,instruction).await?;
+                        if closed {break}
+                    }
+                    SessionInput::Binary(frame)=>{
+                        send_binary(&mut socket, frame.encode()).await?;
+                    }
+                }
             }
             message=socket.recv()=>{
                 let Some(message)=message else {break};

@@ -24,6 +24,10 @@ enum Mode {
     SyncWait,
     /// Report received params and clipboard as `log` instructions.
     Report,
+    /// Paint a known pattern and flush it through the session's channel
+    /// picker: binary frames for a client that announced `binary`, text
+    /// `size`/`img`/`blob`/`end` for everyone else.
+    Frames,
 }
 
 struct TestPlugin {
@@ -113,6 +117,18 @@ impl ProtocolPlugin for TestPlugin {
                     }
                     Ok(())
                 }
+                Mode::Frames => {
+                    let mut display = guac_display::Display::new(64, 32);
+                    display.fill_rect(
+                        guac_display::Rect::new(0, 0, 64, 32),
+                        [0x10, 0x20, 0x30, 0xFF],
+                    );
+                    assert!(ctx.tx.flush_display(&mut display).await?);
+                    ctx.tx.sync().await?;
+                    // Stay alive until the client disconnects.
+                    ctx.tx.cancelled().await;
+                    Ok(())
+                }
             };
             finished.fetch_add(1, Ordering::SeqCst);
             r
@@ -147,7 +163,10 @@ fn start(mode: Mode, buf: usize, cfg: SessionConfig) -> Harness {
     let server = tokio::spawn(async move {
         let (r, mut w) = tokio::io::split(s);
         let mut reader = InstructionReader::new(r);
-        let sel = reader.read().await?.ok_or(SessionError::Closed)?;
+        let sel = match reader.read().await?.ok_or(SessionError::Closed)? {
+            guac_session::SessionInput::Instruction(i) => i,
+            guac_session::SessionInput::Binary(_) => panic!("binary frame before select"),
+        };
         assert_eq!(sel.opcode, "select");
         let hs = handshake(
             &mut reader,
@@ -659,4 +678,137 @@ async fn bp_04_sync_lag_waits_for_client_reply() {
         .await
         .unwrap();
     assert_eq!(h.client.expect("nop").await.args, vec!["acked"]);
+}
+
+// ---- BIN: binary frame channel ----
+
+#[tokio::test]
+async fn bin_01_binary_client_receives_frames_not_text_blobs() {
+    let mut h = start(Mode::Frames, 65536, quick_cfg());
+    h.client.binary = true;
+    h.client.handshake("test", &[], 64, 32).await;
+    // The size instruction stays textual even for a binary client.
+    let size = h.client.expect("size").await;
+    assert_eq!(size.args, vec!["0", "64", "32"]);
+    // Waiting for sync pops the frame off the wire and records it.
+    let sync = h.client.expect("sync").await;
+    // The band arrived as one binary frame, not img/blob/end.
+    let frames = h.client.drain_frames();
+    assert_eq!(frames.len(), 1);
+    let frame = &frames[0];
+    assert_eq!(frame.x, 0);
+    assert_eq!(frame.y, 0);
+    assert_eq!(frame.mime, guac_protocol::Mime::Png);
+    // A PNG signature: raw encoded bytes, no base64 anywhere.
+    assert_eq!(&frame.data[..4], &[0x89, b'P', b'N', b'G']);
+    // No img/blob/end on the text channel for a binary client.
+    assert!(h.client.log.iter().all(|i| i.opcode != "img"));
+    assert!(h.client.log.iter().all(|i| i.opcode != "blob"));
+    // The sync is acknowledged like any other.
+    h.client
+        .send(Instruction::new("sync", [sync.args[0].clone()]))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn bin_02_text_client_keeps_the_classic_channel() {
+    let mut h = start(Mode::Frames, 65536, quick_cfg());
+    // client.binary defaults to false: no `binary` handshake instruction.
+    h.client.handshake("test", &[], 64, 32).await;
+    let ops: Vec<String> = h
+        .client
+        .frame()
+        .await
+        .iter()
+        .map(|i| i.opcode.clone())
+        .collect();
+    assert_eq!(ops, vec!["size", "img", "blob", "end", "sync"]);
+    assert!(h.client.drain_frames().is_empty());
+}
+
+#[tokio::test]
+async fn bin_03_binary_frame_during_handshake_is_a_protocol_violation() {
+    let (c, s) = duplex(65536);
+    let server = tokio::spawn(async move {
+        let (r, mut w) = tokio::io::split(s);
+        let mut reader = InstructionReader::new(r);
+        reader.read().await.unwrap(); // select
+        handshake(&mut reader, &mut w, ARGS, "$x", HANDSHAKE_TIMEOUT).await
+    });
+    let mut cl = SimClient::new(c);
+    cl.send(Instruction::new("select", ["test"])).await.unwrap();
+    cl.expect("args").await;
+    // A wire-framed binary frame in the middle of the handshake.
+    let frame = guac_protocol::BinaryFrame {
+        stream: 0,
+        x: 0,
+        y: 0,
+        mime: guac_protocol::Mime::Png,
+        data: vec![0x89, b'P', b'N', b'G'],
+    };
+    let mut wire = Vec::new();
+    frame.encode_wire_into(&mut wire);
+    cl.send_raw(&wire).await.unwrap();
+    let r = server.await.unwrap();
+    assert!(matches!(r, Err(SessionError::Handshake(_))));
+}
+
+#[tokio::test]
+async fn bin_04_truncated_frame_at_eof_is_a_protocol_error() {
+    let (c, s) = duplex(65536);
+    let server = tokio::spawn(async move {
+        let (r, _w) = tokio::io::split(s);
+        let mut reader = InstructionReader::new(r);
+        reader.read().await
+    });
+    // The client writes only the marker + length (never the payload), then
+    // closes its half: the server's reader hits EOF mid-frame.
+    let frame = guac_protocol::BinaryFrame {
+        stream: 0,
+        x: 0,
+        y: 0,
+        mime: guac_protocol::Mime::Png,
+        data: vec![1, 2, 3, 4],
+    };
+    let mut wire = Vec::new();
+    frame.encode_wire_into(&mut wire);
+    let mut cw = c;
+    tokio::io::AsyncWriteExt::write_all(&mut cw, &wire[..5])
+        .await
+        .unwrap();
+    drop(cw);
+    let r = server.await.unwrap();
+    assert!(matches!(r, Err(SessionError::Protocol(_))));
+}
+
+#[tokio::test]
+async fn bin_05_binary_frames_replay_through_the_testkit() {
+    use guac_testkit::DisplayReplay;
+    let mut h = start(Mode::Frames, 65536, quick_cfg());
+    h.client.binary = true;
+    h.client.handshake("test", &[], 64, 32).await;
+    // The size instruction is still textual; replay it so the layer exists.
+    let mut replay = DisplayReplay::new();
+    let size = h.client.expect("size").await;
+    replay.apply(&size);
+    // Waiting for the sync pops the binary frame off the wire.
+    let sync = h.client.expect("sync").await;
+    let frames = h.client.drain_frames();
+    assert_eq!(frames.len(), 1);
+    replay.apply_frame(&frames[0]);
+    // The band was a solid [0x10, 0x20, 0x30, 0xFF] fill of the whole surface.
+    assert_eq!(replay.size(0), (64, 32));
+    for (x, y) in [(0, 0), (32, 16), (63, 31)] {
+        assert_eq!(replay.pixel(0, x, y), Some([0x10, 0x20, 0x30, 0xFF]));
+    }
+    assert!(
+        replay.unsupported.is_empty(),
+        "replay hit: {:?}",
+        replay.unsupported
+    );
+    h.client
+        .send(Instruction::new("sync", [sync.args[0].clone()]))
+        .await
+        .unwrap();
 }

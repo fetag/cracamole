@@ -6,7 +6,7 @@ use axum::{
 };
 use cracamole_web::{router, WebConfig};
 use futures_util::{SinkExt, StreamExt};
-use guac_protocol::{Instruction, Parser};
+use guac_protocol::{BinaryFrame, Instruction, Mime, Parser};
 use guac_session::{BoxFuture, InputEvent, Params, ProtocolPlugin, SessionCtx, SessionError};
 use serde_json::{json, Value};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
@@ -462,7 +462,9 @@ async fn web_connection_validation_rejects_unsupported_protocols_and_oversized_v
         json!({"name":"K8s","protocol":"kubernetes","params":{"hostname":"host"}}),
         json!({"name":"Blank","protocol":"ssh","params":{"hostname":""}}),
         json!({"name":"Port","protocol":"ssh","params":{"hostname":"host","port":"65536"}}),
-        json!({"name":"Long","protocol":"ssh","params":{"hostname":"host","password":"x".repeat(8193)}}),
+        // 65537 = MAX_ELEMENT_LEN (65536) + 1: the store bounds parameter
+        // values by the protocol parser's element cap.
+        json!({"name":"Long","protocol":"ssh","params":{"hostname":"host","password":"x".repeat(65537)}}),
         json!({"name":"Unknown","protocol":"ssh","params":{"hostname":"host","unrecognized-setting":"x"}}),
     ];
     for value in invalids {
@@ -850,6 +852,20 @@ impl ProtocolPlugin for Spy {
             ctx.tx
                 .send(Instruction::new("size", ["0", "320", "160"]))
                 .await?;
+            if ctx.tx.caps().binary_frames {
+                // Binary-channel client: the band goes out as one frame.
+                let mut data = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+                data.extend(std::iter::repeat_n(0xABu8, 64));
+                ctx.tx
+                    .send_frame(BinaryFrame {
+                        stream: 0,
+                        x: 0,
+                        y: 0,
+                        mime: Mime::Png,
+                        data,
+                    })
+                    .await?;
+            }
             ctx.tx.sync().await?;
             while let Some(event) = ctx.events.recv().await {
                 if let InputEvent::Key { keysym, .. } = event {
@@ -858,6 +874,44 @@ impl ProtocolPlugin for Spy {
                         .await?;
                 }
             }
+            Ok(())
+        })
+    }
+}
+
+/// A plugin that paints one oversized band (larger than the bridge's
+/// tungstenite write buffer) so the binary path is exercised past any
+/// 128 KiB buffering threshold.
+struct BigBand {
+    band_bytes: usize,
+}
+impl ProtocolPlugin for BigBand {
+    fn name(&self) -> &'static str {
+        "ssh"
+    }
+    fn arg_names(&self) -> &'static [&'static str] {
+        &["hostname", "port"]
+    }
+    fn run(&self, mut ctx: SessionCtx, _params: Params) -> BoxFuture<Result<(), SessionError>> {
+        let band_bytes = self.band_bytes;
+        Box::pin(async move {
+            ctx.tx
+                .send(Instruction::new("size", ["0", "320", "160"]))
+                .await?;
+            // A PNG signature plus `band_bytes` of filler: one binary frame.
+            let mut data = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+            data.resize(8 + band_bytes, 0xCD);
+            ctx.tx
+                .send_frame(BinaryFrame {
+                    stream: 0,
+                    x: 0,
+                    y: 0,
+                    mime: Mime::Png,
+                    data,
+                })
+                .await?;
+            ctx.tx.sync().await?;
+            while ctx.events.recv().await.is_some() {}
             Ok(())
         })
     }
@@ -990,6 +1044,129 @@ async fn web_tunnel_auth_origin_server_owned_parameters_ping_and_logout() {
         panic!("logout must send an explicit normal WebSocket close: {closed:?}");
     };
     assert_eq!(u16::from(frame.code), 1000);
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn web_tunnel_binary_frame_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = backend.local_addr().unwrap();
+    let (captured, _capture) = tokio::sync::mpsc::channel(2);
+    tokio::spawn(guacd::serve(
+        backend,
+        Arc::new(guacd::Registry::new().with(Spy { captured })),
+        guacd::ServerConfig::default(),
+        shutdown.clone(),
+    ));
+    let service = app(dir.path(), address, shutdown.clone()).await;
+    let cookie = login(&service).await;
+    let (_, _, connection) = call(
+        &service,
+        "POST",
+        "/api/connections",
+        Some(draft()),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web = listener.local_addr().unwrap();
+    let serving = service.clone();
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            serving.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { stop.cancelled().await })
+        .await
+        .unwrap();
+    });
+    // `?binary=1` opts the session into the binary frame channel.
+    let url = format!(
+        "ws://{web}/api/connections/{}/tunnel?binary=1&width=320&height=160",
+        connection["id"].as_str().unwrap()
+    );
+    let mut request = url.as_str().into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("origin", format!("http://{web}").parse().unwrap());
+    request
+        .headers_mut()
+        .insert("cookie", cookie.parse().unwrap());
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", "guacamole".parse().unwrap());
+    let (mut socket, _response) = connect_async(request).await.unwrap();
+
+    // Text controls (uuid, size) still arrive as text; the band arrives as
+    // one WebSocket binary message; no img/blob/end for a binary client.
+    let mut parser = Parser::new();
+    let mut seen_uuid = false;
+    let mut seen_size = false;
+    let mut frame: Option<Vec<u8>> = None;
+    while !(seen_uuid && seen_size && frame.is_some()) {
+        let message = tokio::time::timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        match message {
+            Message::Binary(payload) => frame = Some(payload.to_vec()),
+            Message::Text(text) => {
+                parser.feed(text.as_bytes()).unwrap();
+                while let Some(i) = parser.next_instruction() {
+                    if i.opcode.is_empty() {
+                        seen_uuid = true
+                    }
+                    if i.opcode == "size" {
+                        seen_size = true
+                    }
+                    assert_ne!(i.opcode, "img", "binary client must not get img");
+                    assert_ne!(i.opcode, "blob", "binary client must not get blob");
+                }
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+    // The payload is the frame header plus the raw bytes Spy encoded —
+    // no base64, no instruction framing.
+    let decoded = BinaryFrame::decode(&frame.unwrap()).unwrap();
+    assert_eq!(decoded.stream, 0);
+    assert_eq!(decoded.x, 0);
+    assert_eq!(decoded.y, 0);
+    assert_eq!(decoded.mime, Mime::Png);
+    assert_eq!(decoded.data.len(), 72);
+    assert_eq!(
+        &decoded.data[..8],
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    );
+    assert!(decoded.data[8..].iter().all(|&b| b == 0xAB));
+
+    // The browser→server direction still rejects binary messages (unchanged):
+    // the tunnel tears down. Control text still in flight (e.g. the sync)
+    // may arrive first; only close/EOF/error ends the tunnel.
+    socket
+        .send(Message::Binary(vec![0u8; 4].into()))
+        .await
+        .unwrap();
+    let torn_down = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(message) = socket.next().await {
+            match message {
+                Ok(Message::Close(_)) | Err(_) => return true,
+                Ok(_) => {}
+            }
+        }
+        true // stream ended without a close frame
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        torn_down,
+        "tunnel must tear down on a browser binary message"
+    );
     shutdown.cancel();
 }
 
@@ -1243,5 +1420,88 @@ async fn portable_uri_export_and_preview_reject_credentials() {
         .await
         .0,
         StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn web_tunnel_large_binary_frame_is_not_write_buffer_blocked() {
+    // A full-screen band easily exceeds the 128 KiB tungstenite write buffer.
+    // The bridge must deliver it as one binary message, not fail with
+    // WriteBufferFull or silently split/truncate it.
+    const BAND_BYTES: usize = 512 * 1024; // 512 KiB, well past 128 KiB
+    let dir = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = backend.local_addr().unwrap();
+    tokio::spawn(guacd::serve(
+        backend,
+        Arc::new(guacd::Registry::new().with(BigBand {
+            band_bytes: BAND_BYTES,
+        })),
+        guacd::ServerConfig::default(),
+        shutdown.clone(),
+    ));
+    let service = app(dir.path(), address, shutdown.clone()).await;
+    let cookie = login(&service).await;
+    let (_, _, connection) = call(
+        &service,
+        "POST",
+        "/api/connections",
+        Some(draft()),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web = listener.local_addr().unwrap();
+    let serving = service.clone();
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            serving.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { stop.cancelled().await })
+        .await
+        .unwrap();
+    });
+    let url = format!(
+        "ws://{web}/api/connections/{}/tunnel?binary=1&width=320&height=160",
+        connection["id"].as_str().unwrap()
+    );
+    let mut request = url.as_str().into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("origin", format!("http://{web}").parse().unwrap());
+    request
+        .headers_mut()
+        .insert("cookie", cookie.parse().unwrap());
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", "guacamole".parse().unwrap());
+    let (mut socket, _response) = connect_async(request).await.unwrap();
+
+    // Collect the first binary message; it must be the full oversized band.
+    let mut frame: Option<Vec<u8>> = None;
+    while frame.is_none() {
+        let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("bridge must deliver the large frame within the timeout")
+            .unwrap()
+            .unwrap();
+        if let Message::Binary(payload) = message {
+            frame = Some(payload.to_vec());
+        }
+    }
+    let decoded = BinaryFrame::decode(&frame.unwrap()).unwrap();
+    assert_eq!(decoded.mime, Mime::Png);
+    assert_eq!(decoded.data.len(), 8 + BAND_BYTES);
+    assert_eq!(
+        &decoded.data[..8],
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    );
+    assert!(
+        decoded.data[8..].iter().all(|&b| b == 0xCD),
+        "band payload must arrive intact"
     );
 }

@@ -30,7 +30,7 @@ web/
     main.js             # 進入點：只做組裝與啟動
     api.js              # 唯一的 fetch 封裝（錯誤正規化 {status,message,field}、逾時、401 統一處理）
     state.js            # 單一事件化狀態
-    session/            # guac.js（唯一接觸 Guacamole 的地方）、reasons.js（結束原因→可行動訊息）、keys.js（輔助鍵）
+    session/            # guac.js（工作階段組裝）、tunnel.js（二元幀 Tunnel）、text.js（剪貼簿）、reasons.js（結束原因→可行動訊息）、keys.js（輔助鍵）；此目錄是唯一接觸 Guacamole 的地方
     views/              # login、drawer、library、editor、stage
     ui/                 # dialog.js（唯一的對話框／確認機制）、toast.js
     util/               # dom.js、protocols.js、theme.js

@@ -1,5 +1,5 @@
 use base64::Engine;
-use guac_protocol::Instruction;
+use guac_protocol::{BinaryFrame, Instruction};
 use std::collections::HashMap;
 
 /// RGBA pixel.
@@ -137,6 +137,12 @@ impl DisplayReplay {
         }
     }
 
+    /// Replay one binary-channel frame (the equivalent of an
+    /// `img`+`blob`…+`end` sequence) onto layer 0.
+    pub fn apply_frame(&mut self, frame: &BinaryFrame) {
+        self.blit(0, frame.x, frame.y, frame.mime.mimetype(), &frame.data);
+    }
+
     fn blit(&mut self, layer: i32, x: i32, y: i32, mime: &str, data: &[u8]) {
         let (w, h, rgba): (usize, usize, Vec<u8>) = if mime == "image/x-raw-rgba" {
             // test-only format: u16 w, u16 h big-endian, then RGBA
@@ -151,6 +157,14 @@ impl DisplayReplay {
                 Some(v) => v,
                 None => {
                     self.unsupported.push("png-decode-failed".into());
+                    return;
+                }
+            }
+        } else if mime == "image/jpeg" {
+            match decode_jpeg(data) {
+                Some(v) => v,
+                None => {
+                    self.unsupported.push("jpeg-decode-failed".into());
                     return;
                 }
             }
@@ -194,5 +208,20 @@ fn decode_png(data: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
             .collect(),
         png::ColorType::Indexed => return None,
     };
+    Some((w, h, rgba))
+}
+
+/// Decode a JPEG to RGBA (alpha forced to 255; JPEG has no alpha channel).
+fn decode_jpeg(data: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(data));
+    decoder.read_info().ok()?;
+    let info = decoder.info()?;
+    let rgb = decoder.decode().ok()?;
+    let (w, h) = (info.width as usize, info.height as usize);
+    // jpeg-decoder's default output is RGB24; pad to RGBA for the blitter.
+    let rgba = rgb
+        .chunks(3)
+        .flat_map(|c| [c[0], c[1], c[2], 255])
+        .collect();
     Some((w, h, rgba))
 }

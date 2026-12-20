@@ -4,5 +4,5 @@
 mod client;
 mod display;
 
-pub use client::{HandshakeOutcome, SimClient};
+pub use client::{HandshakeOutcome, SessionInput, SimClient};
 pub use display::{DisplayReplay, Pixel};

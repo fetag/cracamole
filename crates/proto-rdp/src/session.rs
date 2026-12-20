@@ -8,20 +8,23 @@ use crate::settings::RdpSettings;
 use base64::Engine as _;
 use guac_display::Display;
 use guac_protocol::Instruction;
-use guac_session::{connect_tcp, InputEvent, SessionCtx, SessionError, Status};
+use guac_session::{
+    connect_tcp, FramePacer, InputEvent, SessionCtx, SessionError, Status, LAG_GIVE_UP,
+    SYNC_INFLIGHT_LIMIT, SYNC_INTERVAL,
+};
 use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, FormatDataResponse};
 use ironrdp_cliprdr::{CliprdrClient, CliprdrSvcMessages};
 use ironrdp_connector::connection_activation::{
     ConnectionActivationFactory, ConnectionActivationSequence, ConnectionActivationState,
 };
 use ironrdp_input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
-use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_tokio::{single_sequence_step, FramedWrite};
 use std::time::Duration;
 use tokio::time::Instant;
 
-const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+/// Idle heartbeat: keep the tunnel alive (and prove liveness to the client)
+/// even while the desktop is static.
 const HEARTBEAT: Duration = Duration::from_secs(5);
 /// Window resizes are coalesced: the desktop is resized once the browser size settles.
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -77,10 +80,15 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
     .build();
 
     let mut display = Display::new(u32::from(width), u32::from(height));
+    // Only take the lossy JPEG path when the client announced image/jpeg in
+    // its handshake; everything else stays lossless PNG.
+    display.set_jpeg_enabled(caps.supports_jpeg());
     let mut input = Database::new();
     let mut buttons: u32 = 0;
     let mut dirty = true;
     let mut last_frame: Option<Instant> = None;
+    let mut last_sync: Option<Instant> = None;
+    let mut pacer = FramePacer::new();
     let mut heartbeat = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pending: Vec<ironrdp_pdu::geometry::InclusiveRectangle> = vec![];
@@ -97,7 +105,7 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
             }
         };
         let next_frame = match (dirty, last_frame) {
-            (true, Some(t)) => Some(t + FRAME_INTERVAL),
+            (true, Some(t)) => Some(t + pacer.interval()),
             (true, None) => Some(Instant::now()),
             _ => None,
         };
@@ -234,19 +242,38 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
                 ctx.tx.sync().await?;
             }
             _ = frame_due => {
-                paint(&mut display, &image, &mut pending);
-                let out = display.flush();
-                if !out.is_empty() {
-                    for ins in out {
-                        ctx.tx.send(ins).await?;
-                    }
-                    ctx.tx.sync().await?;
+                paint(
+                    &mut display,
+                    image.data(),
+                    usize::from(image.width()),
+                    usize::from(image.height()),
+                    &mut pending,
+                );
+                if ctx.tx.flush_display(&mut display).await? {
                     last_frame = Some(Instant::now());
-                    tokio::select! {
-                        _ = ctx.tx.wait_lag(2) => {}
-                        _ = tokio::time::sleep(Duration::from_secs(10)) => {
-                            tracing::warn!("client did not acknowledge frames for 10s; continuing");
-                        }
+                    // Sync on a cadence instead of every frame: the frames in
+                    // between stay in flight, so only the sync pays the ack round
+                    // trip. The lag valve rides the same cadence.
+                    if last_sync.is_none_or(|t| t.elapsed() >= SYNC_INTERVAL) {
+                        ctx.tx.sync().await?;
+                        last_sync = Some(Instant::now());
+                        // The lag valve's outcome is the pacer's congestion
+                        // signal: waiting means the client is falling behind,
+                        // so the flush spacing grows; clear checks shrink it
+                        // back. If the session is already tearing down
+                        // (client gone), wait_lag errors — treat that as
+                        // congested; the loop's cancelled branch ends the
+                        // session on the next iteration either way.
+                        let waited = tokio::select! {
+                            r = ctx.tx.wait_lag(SYNC_INFLIGHT_LIMIT) => r.unwrap_or(true),
+                            _ = tokio::time::sleep(LAG_GIVE_UP) => {
+                                tracing::warn!(
+                                    "client did not acknowledge frames for {LAG_GIVE_UP:?}; continuing"
+                                );
+                                true
+                            }
+                        };
+                        pacer.note_lag_check(waited);
                     }
                 }
                 dirty = false;
@@ -388,14 +415,17 @@ async fn graceful_shutdown(stage: &mut ActiveStage, framed: &mut Framed) {
     }
 }
 
-/// Copy updated rectangles from the decoded RGBA image into the Guacamole framebuffer.
+/// Copy updated rectangles from the decoded RGBA desktop into the Guacamole
+/// framebuffer. `data` is the full decoded desktop (RGBA, stride `iw * 4`);
+/// every rectangle is read from its own position in the source, so a rectangle
+/// that does not start at the left edge must not read from column 0.
 fn paint(
     display: &mut Display,
-    image: &DecodedImage,
+    data: &[u8],
+    iw: usize,
+    ih: usize,
     pending: &mut Vec<ironrdp_pdu::geometry::InclusiveRectangle>,
 ) {
-    let (iw, ih) = (usize::from(image.width()), usize::from(image.height()));
-    let data = image.data();
     for rect in pending.drain(..) {
         let (x0, y0) = (usize::from(rect.left), usize::from(rect.top));
         let (x1, y1) = (
@@ -407,11 +437,11 @@ fn paint(
         }
         for y in y0..y1 {
             let row = y * iw * 4;
-            for x in x0..x1 {
-                let o = row + x * 4;
-                if let Some(px) = data.get(o..o + 3) {
-                    display.put_pixel_raw(x as u32, y as u32, [px[0], px[1], px[2], 255]);
-                }
+            // One memcpy per row instead of one framebuffer write per pixel;
+            // the source slice starts at this row's x0 column, and
+            // put_row_raw forces alpha to 255, matching the old RGB+255 write.
+            if let Some(src) = data.get(row + x0 * 4..row + x1 * 4) {
+                display.put_row_raw(x0 as u32, y as u32, src);
             }
         }
         display.mark_dirty(guac_display::Rect::new(
@@ -483,5 +513,77 @@ fn operations_for(event: InputEvent, buttons: &mut u32, shift_down: bool) -> Vec
             ops
         }
         InputEvent::Resize { .. } | InputEvent::Clipboard(_) => vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Source pixel (x, y) is `[x, y, 0x30, 0xff]`: the red channel encodes the
+    /// source column, so any horizontal shift of a copied row is visible.
+    fn source(iw: usize, ih: usize) -> Vec<u8> {
+        let mut data = Vec::with_capacity(iw * ih * 4);
+        for y in 0..ih {
+            for x in 0..iw {
+                data.extend_from_slice(&[x as u8, y as u8, 0x30, 0xff]);
+            }
+        }
+        data
+    }
+
+    fn rect(
+        left: u16,
+        top: u16,
+        right: u16,
+        bottom: u16,
+    ) -> ironrdp_pdu::geometry::InclusiveRectangle {
+        ironrdp_pdu::geometry::InclusiveRectangle {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn paint_reads_each_rectangle_from_its_own_source_columns() {
+        const IW: usize = 32;
+        const IH: usize = 8;
+        let src = source(IW, IH);
+        let mut display = Display::new(IW as u32, IH as u32);
+        let mut pending = vec![
+            // A rectangle that does not start at the left edge: reading the row
+            // from column 0 instead of x0 would shift every pixel of it.
+            rect(10, 2, 21, 5),
+            // The left-edge rectangle keeps working unchanged.
+            rect(0, 0, 7, 1),
+            // A rectangle past the right/bottom edge clamps to the image size.
+            rect(24, 6, IW as u16 + 8, IH as u16 + 8),
+        ];
+        paint(&mut display, &src, IW, IH, &mut pending);
+        assert!(pending.is_empty(), "rectangles must be drained");
+        let fb = display.framebuffer();
+        for y in 0..IH {
+            for x in 0..IW {
+                let o = (y * IW + x) * 4;
+                let covered = ((10..=21).contains(&x) && (2..=5).contains(&y))
+                    || ((0..=7).contains(&x) && (0..=1).contains(&y))
+                    || (x >= 24 && y >= 6);
+                if covered {
+                    assert_eq!(
+                        &fb[o..o + 4],
+                        &[x as u8, y as u8, 0x30, 255],
+                        "pixel ({x},{y}) did not come from source column {x}"
+                    );
+                } else {
+                    assert_eq!(
+                        &fb[o..o + 4],
+                        &[0, 0, 0, 0],
+                        "pixel ({x},{y}) outside every rectangle must stay untouched"
+                    );
+                }
+            }
+        }
     }
 }

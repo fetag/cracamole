@@ -91,10 +91,13 @@ fn pr_11b_period_without_digits_is_error() {
 
 #[test]
 fn pr_12_element_too_long() {
-    assert_eq!(parse_all(b"8193.").unwrap_err(), ParseError::ElementTooLong);
+    assert_eq!(
+        parse_all(b"65537.").unwrap_err(),
+        ParseError::ElementTooLong
+    );
     // exactly at the limit is accepted
     let mut p = Parser::new();
-    assert!(p.feed(b"8192.").is_ok());
+    assert!(p.feed(b"65536.").is_ok());
 }
 
 #[test]

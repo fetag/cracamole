@@ -12,6 +12,10 @@ pub enum ParseError {
     BadTerminator,
     #[error("element is not valid UTF-8")]
     InvalidUtf8,
+    #[error("binary frame is malformed")]
+    BadBinaryFrame,
+    #[error("stream ended in the middle of a binary frame")]
+    TruncatedFrame,
     #[error("parser previously failed")]
     Poisoned,
 }

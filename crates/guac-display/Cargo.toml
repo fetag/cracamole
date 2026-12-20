@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 guac-protocol = { path = "../guac-protocol" }
 png = "0.18"
+jpeg-encoder = "0.7"
 base64 = "0.23"
 
 [dev-dependencies]
