@@ -48,37 +48,73 @@ flowchart LR
 
 ### Docker Compose
 
-前置需求：主機已安裝 Docker Engine 與 Compose v2（Ubuntu：`apt install docker.io docker-compose-v2`）。
+以下以 Ubuntu 24.04 為例，所有指令都在目標主機的終端機依序執行（非 root 帳號請保留 `sudo`）。
 
-建議的主機目錄佈局（統一放在 `/opt/cracamole/`，備份只需 `data/` 與 `.env`）：
+**1. 安裝前置套件**（已安裝可略過）
+
+```sh
+sudo apt-get update
+sudo apt-get install -y git docker.io docker-compose-v2 openssl
+```
+
+**2. 取得專案**
+
+主機目錄統一放在 `/opt/cracamole/`，備份只需 `data/` 與 `.env`：
 
 ```
 /opt/cracamole/
 ├── app/    原始碼（含 docker/compose.yml）
 ├── data/   連線庫 connections.json（容器內 /data，需屬於 UID 1000、權限 0700）
-└── .env    部署設定（權限 0600，已被 Git 忽略）
+└── .env    部署設定（權限 0600）
 ```
 
 ```sh
-sudo install -d -m 0700 -o 1000 -g 1000 /opt/cracamole/data
+sudo mkdir -p /opt/cracamole
+sudo git clone https://github.com/meteorssky/cracamole.git /opt/cracamole/app
 ```
 
-在 `/opt/cracamole/.env` 建立：
-
-```dotenv
-CRACAMOLE_ADMIN_USERNAME=admin
-CRACAMOLE_ADMIN_PASSWORD=replace-with-your-own-strong-password
-CRACAMOLE_HOST_DATA_DIR=/opt/cracamole/data
-# 發布位址：預設 127.0.0.1（僅本機）；區網直連請填本機 IP（明文 HTTP，僅限可信內網）
-CRACAMOLE_PUBLISH_ADDR=127.0.0.1
-```
+**3. 建立資料目錄與設定檔**
 
 ```sh
 cd /opt/cracamole
-docker compose -p cracamole --env-file .env -f app/docker/compose.yml up -d --build --wait
+sudo install -d -m 0700 -o 1000 -g 1000 data
+sudo install -m 0600 app/.env.example .env
+# 產生隨機管理員密碼（可改用自己的，至少 12 字元）
+sudo sed -i "s|^CRACAMOLE_ADMIN_PASSWORD=.*|CRACAMOLE_ADMIN_PASSWORD=$(openssl rand -base64 24 | tr -d '/+=')|" .env
 ```
 
-Compose 預設從 compose 檔所在目錄讀 `.env`，因此必須明確加上 `--env-file .env`。開啟 <http://localhost:8080/> 登入（區網則為 `http://<CRACAMOLE_PUBLISH_ADDR>:8080/`）。容器以非特權使用者、唯讀根檔案系統、`cap_drop: [ALL]` 執行；連線設定以 bind mount 存於 `CRACAMOLE_HOST_DATA_DIR`（未設定時為 compose 檔旁的 `./data`）。目標主機名稱由容器內解析，`localhost` 指容器本身。
+`.env` 內容說明（可用 `sudo nano .env` 修改，查看密碼：`sudo cat .env`）：
+
+```dotenv
+CRACAMOLE_ADMIN_USERNAME=admin
+CRACAMOLE_ADMIN_PASSWORD=<上一步產生的密碼>
+CRACAMOLE_HOST_DATA_DIR=/opt/cracamole/data
+# 發布位址：預設 127.0.0.1（僅本機）；區網直連請改為本機 IP（明文 HTTP，僅限可信內網）
+CRACAMOLE_PUBLISH_ADDR=127.0.0.1
+```
+
+**4. 建置並啟動**（必須在 `/opt/cracamole` 執行，也就是 `app/` 的上一層）
+
+```sh
+cd /opt/cracamole
+sudo docker compose -p cracamole --env-file .env -f app/docker/compose.yml up -d --build --wait
+```
+
+首次建置需下載依賴並編譯，約需數分鐘。完成後 `sudo docker compose -p cracamole --env-file .env -f app/docker/compose.yml ps` 應顯示 `healthy`。Compose 預設從 compose 檔所在目錄讀 `.env`，因此必須明確加上 `--env-file .env`。
+
+**5. 登入**
+
+開啟 <http://localhost:8080/>（區網則為 `http://<CRACAMOLE_PUBLISH_ADDR>:8080/`），以 `.env` 的帳號與密碼登入。
+
+**更新版本**
+
+```sh
+cd /opt/cracamole/app && sudo git pull
+cd /opt/cracamole
+sudo docker compose -p cracamole --env-file .env -f app/docker/compose.yml up -d --build --wait
+```
+
+容器以非特權使用者、唯讀根檔案系統、`cap_drop: [ALL]` 執行；連線設定以 bind mount 存於 `CRACAMOLE_HOST_DATA_DIR`。目標主機名稱由容器內解析，`localhost` 指容器本身。
 
 ### 本機執行
 
