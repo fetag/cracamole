@@ -5,6 +5,9 @@ mod auth;
 mod protocols;
 mod proxy;
 use cracamole_store as store;
+/// Phase 3 Stage 0b: server-side H.264 WebRTC sender session. Public so the
+/// loopback integration test (and later stages wiring signaling) can reach it.
+pub mod rtc;
 mod trust;
 mod tunnel;
 pub use proxy::parse_trusted_proxies;

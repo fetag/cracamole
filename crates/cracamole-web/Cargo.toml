@@ -20,9 +20,32 @@ guac-terminal = { path = "../guac-terminal" }
 tokio.workspace = true
 tokio-util = "0.7"
 tracing.workspace = true
+# Phase 3 Stage 0b: WebRTC transport for H.264 video. The crypto backend is
+# aws-lc-rs, NOT the webrtc default ring: proto-rdp reaches the same rustls
+# 0.23.46 through ironrdp-tls → tokio-rustls with the aws_lc_rs provider, and
+# rustls 0.23 panics workspace-wide when both 'ring' and 'aws_lc_rs' features
+# are enabled at once (ambiguous process-level CryptoProvider). aws-lc-rs is
+# already the tree's provider (aws-lc-sys builds in the baseline lock via
+# proto-rdp), keeps the no-OpenSSL constraint, and makes the union
+# unambiguous. `rtc` is the sans-io core webrtc builds on; it is pinned to
+# exactly the version webrtc 0.21.4 depends on so both sides share one set of
+# types (a second rtc major in the tree would make codec types unnameable
+# across the boundary). The codec/packetizer types the sender needs
+# (RTCRtpCodecParameters, MIME_TYPE_H264, Sample, ...) are not re-exported by
+# `webrtc`, so the core crate is a direct dependency.
+webrtc = { version = "=0.21.4", default-features = false, features = ["runtime-tokio", "crypto-aws-lc-rs"] }
+rtc = { version = "=0.21.4", default-features = false, features = ["crypto-aws-lc-rs"] }
+bytes = "=1.12.1"
+rand = "=0.9.5"
+async-trait = "=0.1.92"
 
 [dev-dependencies]
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 tokio-tungstenite = "0.29"
+# Loopback H.264 test: encode frames with the Stage 0a encoder and decode
+# the received bitstream back for a PSNR check. openh264 is pinned to the
+# same version proto-media uses, so the tree compiles it once.
+proto-media = { path = "../proto-media" }
+openh264 = "=0.9.10"
 
