@@ -10,13 +10,11 @@ services:
       CRACAMOLE_ADMIN_PASSWORD: ${CRACAMOLE_ADMIN_PASSWORD:?Set a password of at least 12 characters}
       CRACAMOLE_SECURE_COOKIE: ${CRACAMOLE_SECURE_COOKIE:-false}
       CRACAMOLE_TRUSTED_PROXIES: ${CRACAMOLE_TRUSTED_PROXIES:-}
-    ports: ["127.0.0.1:8080:8080"]
-    volumes: ["connections:/data"]
+    ports: ["${CRACAMOLE_PUBLISH_ADDR:-127.0.0.1}:8080:8080"]
+    volumes: ["${CRACAMOLE_HOST_DATA_DIR:-./data}:/data"]
     mem_limit: 1536m
     pids_limit: 128
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     restart: unless-stopped
-volumes:
-  connections:

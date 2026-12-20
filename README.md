@@ -48,18 +48,37 @@ flowchart LR
 
 ### Docker Compose
 
-在專案根目錄建立 `.env`（已被 Git 忽略）：
+前置需求：主機已安裝 Docker Engine 與 Compose v2（Ubuntu：`apt install docker.io docker-compose-v2`）。
+
+建議的主機目錄佈局（統一放在 `/opt/cracamole/`，備份只需 `data/` 與 `.env`）：
+
+```
+/opt/cracamole/
+├── app/    原始碼（含 docker/compose.yml）
+├── data/   連線庫 connections.json（容器內 /data，需屬於 UID 1000、權限 0700）
+└── .env    部署設定（權限 0600，已被 Git 忽略）
+```
+
+```sh
+sudo install -d -m 0700 -o 1000 -g 1000 /opt/cracamole/data
+```
+
+在 `/opt/cracamole/.env` 建立：
 
 ```dotenv
 CRACAMOLE_ADMIN_USERNAME=admin
 CRACAMOLE_ADMIN_PASSWORD=replace-with-your-own-strong-password
+CRACAMOLE_HOST_DATA_DIR=/opt/cracamole/data
+# 發布位址：預設 127.0.0.1（僅本機）；區網直連請填本機 IP（明文 HTTP，僅限可信內網）
+CRACAMOLE_PUBLISH_ADDR=127.0.0.1
 ```
 
 ```sh
-docker compose -f docker/compose.yml up -d --build --wait
+cd /opt/cracamole
+docker compose -p cracamole --env-file .env -f app/docker/compose.yml up -d --build --wait
 ```
 
-開啟 <http://localhost:8080/> 登入。預設只發布至宿主機 `127.0.0.1:8080`，容器以非特權使用者、唯讀根檔案系統、`cap_drop: [ALL]` 執行；連線設定存於 volume `connections`（`down -v` 會刪除）。目標主機名稱由容器內解析，`localhost` 指容器本身。
+Compose 預設從 compose 檔所在目錄讀 `.env`，因此必須明確加上 `--env-file .env`。開啟 <http://localhost:8080/> 登入（區網則為 `http://<CRACAMOLE_PUBLISH_ADDR>:8080/`）。容器以非特權使用者、唯讀根檔案系統、`cap_drop: [ALL]` 執行；連線設定以 bind mount 存於 `CRACAMOLE_HOST_DATA_DIR`（未設定時為 compose 檔旁的 `./data`）。目標主機名稱由容器內解析，`localhost` 指容器本身。
 
 ### 本機執行
 
