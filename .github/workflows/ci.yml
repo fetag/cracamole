@@ -45,8 +45,7 @@ jobs:
             body=$(grep -E -A12 '^(error|warning: unused)|panicked at|FAILED|^failures' out.log | head -c 30000)
             [ -n "$body" ] || body=$(tail -n 80 out.log)
             body=${body//'%'/'%25'}
-            echo "::error::${body//$'
-'/'%0A'}"
+            echo "::error::${body//$'\n'/'%0A'}"
             exit 1
           }
   audit:
@@ -64,8 +63,7 @@ jobs:
             body=$(grep -E -A12 '^(Crate|error)' out.log | head -c 30000)
             [ -n "$body" ] || body=$(tail -n 80 out.log)
             body=${body//'%'/'%25'}
-            echo "::error::${body//$'
-'/'%0A'}"
+            echo "::error::${body//$'\n'/'%0A'}"
             exit 1
           }
   docker:

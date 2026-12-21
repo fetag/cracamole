@@ -183,7 +183,7 @@ location / {
 | `CRACAMOLE_TURN_CRED` | 否 | 空 | TURN 密碼（設定 `CRACAMOLE_TURN_URL` 時必填；只進 webrtc-rs ICE 設定，不寫入日誌、URL 或 Git） |
 | `LOG_LEVEL` | 否 | `info` | `error`／`warn`／`info`／`debug`／`trace` |
 
-WebRTC 媒體路徑（RDP／VNC 的 H.264）預設啟用，但 ICE host candidate 是伺服器位址；經只轉送 TCP/HTTPS 的 reverse proxy（NPM）從網際網路連線時，瀏覽器到不了該 candidate，需要 `CRACAMOLE_TURN_*` 設定的 TURN 中繼才能穿透。TURN 帳密有值而 URL 為空時只會記警告（TURN 停用）；URL 有值而帳密不全、或 URL 缺少 `turn:`／`turns:` scheme 時啟動失敗並指出變數名稱。
+WebRTC 媒體路徑（RDP／VNC 的 H.264）預設啟用，但 ICE host candidate 是伺服器位址；經只轉送 TCP/HTTPS 的 reverse proxy（NPM）從網際網路連線時，瀏覽器到不了該 candidate，需要 `CRACAMOLE_TURN_*` 設定的 TURN 中繼才能穿透。內附的 `coturn` 服務預設不啟動；要使用時在 `.env` 設定 `COMPOSE_PROFILES=turn` 與上述 `CRACAMOLE_TURN_*`，帳密未設定時它會拒絕啟動。TURN 帳密有值而 URL 為空時只會記警告（TURN 停用）；URL 有值而帳密不全、或 URL 缺少 `turn:`／`turns:` scheme 時啟動失敗並指出變數名稱。
 
 ## Windows 桌面版
 
