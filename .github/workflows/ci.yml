@@ -103,7 +103,7 @@ jobs:
         run: docker build -f docker/cracamole-web.Dockerfile -t cracamole-web:ci .
       - name: Java-free browser tests
         run: |
-          docker compose -p cracamole-e2e -f docker/compose.e2e.yml build backend
+          docker compose -p cracamole-e2e -f docker/compose.e2e.yml build backend rdp
           docker compose -p cracamole-e2e -f docker/compose.e2e.yml up -d --no-build --wait
           cd tests/e2e
           npm ci
