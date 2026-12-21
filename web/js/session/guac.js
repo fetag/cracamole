@@ -81,6 +81,25 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
     const blob = new Blob([frame.data], { type: frame.mimetype });
     display.drawBlob(layer, frame.x, frame.y, blob);
   };
+  // Scale the display to fit the mount, never enlarging past 1:1. VNC (and any
+  // protocol that keeps the server's framebuffer size) cannot resize the remote
+  // desktop server-side, so the client scales it down to fit the window; RDP and
+  // the terminals resize server-side and already match the window, so this is a
+  // no-op for them. The Guacamole Mouse handler divides by display.getScale(),
+  // so pointer coordinates stay correct while scaled.
+  const fitDisplay = () => {
+    const width = display.getWidth();
+    const height = display.getHeight();
+    if (!width || !height) return;
+    const scale = Math.min(
+      1,
+      mount.clientWidth / width,
+      mount.clientHeight / height,
+    );
+    display.scale(scale);
+  };
+  // Re-fit when the remote display changes size (server-side resize).
+  display.onresize = fitDisplay;
   const host = document.createElement('div');
   host.append(display.getElement());
   mount.append(host);
@@ -308,7 +327,10 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
   }
 
   const resizeObserver = new ResizeObserver(() => {
-    if (state === 'connected') client.sendSize(Math.max(1, mount.clientWidth), Math.max(1, mount.clientHeight));
+    if (state === 'connected') {
+      client.sendSize(Math.max(1, mount.clientWidth), Math.max(1, mount.clientHeight));
+      fitDisplay();
+    }
   });
   resizeObserver.observe(mount);
   const onFocusOut = event => {
