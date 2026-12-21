@@ -267,7 +267,12 @@ async fn vnc_a_01_none_security_paints_a_raw_update() {
         let (pixel_format, encodings, request) = read_setup(&mut s).await;
         assert_eq!(&pixel_format[..8], &[0, 0, 0, 0, 32, 24, 0, 1]);
         assert_eq!(encodings[0], 2);
-        assert_eq!(&encodings[4..8], &16i32.to_be_bytes(), "ZRLE preferred");
+        assert_eq!(&encodings[4..8], &7i32.to_be_bytes(), "Tight preferred");
+        assert_eq!(
+            &encodings[8..12],
+            &proto_vnc::decode::ENC_TIGHT_JPEG_QLVL.to_be_bytes(),
+            "JPEG quality level advertised"
+        );
         assert_eq!(
             request,
             [3, 0, 0, 0, 0, 0, 0, 8, 0, 4],
@@ -801,7 +806,8 @@ async fn vnc_h_03_oversized_desktop_is_refused_before_allocating() {
 
 #[tokio::test]
 async fn vnc_h_04_unknown_encoding_and_message_types_are_refused() {
-    let (status, _) = hostile(update(&[rect(0, 0, 1, 1, 7, &[0u8; 4])]), 8, 8).await;
+    // Encoding 7 is Tight now, so a genuinely unknown encoding (9) must fail.
+    let (status, _) = hostile(update(&[rect(0, 0, 1, 1, 9, &[0u8; 4])]), 8, 8).await;
     assert_eq!(status, 0x0203);
     let (status, _) = hostile(vec![99], 8, 8).await;
     assert_eq!(status, 0x0203);

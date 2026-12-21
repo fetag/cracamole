@@ -80,13 +80,19 @@ pub fn clipboard_text(bytes: &[u8], encoding: ClipboardEncoding) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode::ENC_TIGHT_JPEG_QLVL;
 
     #[test]
     fn fixed_messages_have_the_documented_layout() {
         assert_eq!(set_pixel_format(&PixelFormat::rgb32(false)).len(), 20);
         let enc = set_encodings();
         assert_eq!(&enc[..4], &[2, 0, 0, REQUESTED_ENCODINGS.len() as u8]);
-        assert_eq!(&enc[4..8], &16i32.to_be_bytes());
+        assert_eq!(&enc[4..8], &7i32.to_be_bytes(), "Tight preferred");
+        assert_eq!(
+            &enc[8..12],
+            &ENC_TIGHT_JPEG_QLVL.to_be_bytes(),
+            "JPEG quality level advertised right after Tight"
+        );
         assert_eq!(enc.len(), 4 + 4 * REQUESTED_ENCODINGS.len());
         assert_eq!(
             update_request(true, 1024, 768),

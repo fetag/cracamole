@@ -3263,6 +3263,8 @@ dependencies = [
  "guac-protocol",
  "guac-session",
  "guac-testkit",
+ "jpeg-decoder",
+ "jpeg-encoder",
  "md-5 0.11.0",
  "num-bigint 0.4.8",
  "tokio",

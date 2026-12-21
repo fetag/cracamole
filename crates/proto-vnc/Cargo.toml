@@ -19,7 +19,10 @@ num-bigint = "0.4"
 getrandom = "0.4"
 # ZRLE encoding.
 flate2 = "1"
+# Tight encoding JPEG sub-encoding (same version and features as cracamole-desktop).
+jpeg-decoder = { version = "0.3", default-features = false, features = ["platform_independent"] }
 
 [dev-dependencies]
 guac-testkit = { path = "../guac-testkit" }
 tokio = { workspace = true, features = ["test-util"] }
+jpeg-encoder = "0.7"

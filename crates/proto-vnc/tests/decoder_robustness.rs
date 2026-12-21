@@ -43,7 +43,7 @@ async fn feed(bytes: Vec<u8>, format: PixelFormat) {
 
 /// A plausible update header followed by noise, so that decoding gets past the first checks.
 fn structured(rng: &mut Rng) -> Vec<u8> {
-    let encodings: [i32; 8] = [0, 1, 5, 16, -223, -308, 2, 99];
+    let encodings: [i32; 8] = [0, 1, 5, 16, -223, -308, 7, 99];
     let mut data = vec![];
     for _ in 0..rng.below(4) + 1 {
         data.extend_from_slice(&[0, 0, 0, (rng.below(3) + 1) as u8]);

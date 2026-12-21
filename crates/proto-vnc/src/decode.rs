@@ -1,5 +1,5 @@
-//! Server-to-client RFB messages and the rectangle encodings Raw, CopyRect, Hextile and ZRLE,
-//! plus the DesktopSize / ExtendedDesktopSize pseudo-encodings.
+//! Server-to-client RFB messages and the rectangle encodings Raw, CopyRect, Hextile, Tight and
+//! ZRLE, plus the DesktopSize / ExtendedDesktopSize pseudo-encodings.
 //!
 //! Everything read here comes from an untrusted peer: sizes are checked before allocation and
 //! rectangles must lie inside the framebuffer.
@@ -14,12 +14,20 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 pub const ENC_RAW: i32 = 0;
 pub const ENC_COPY_RECT: i32 = 1;
 pub const ENC_HEXTILE: i32 = 5;
+pub const ENC_TIGHT: i32 = 7;
+/// JPEG quality level pseudo-encoding (Tight spec §1.7.7.1): -23 is the highest
+/// quality (level 9), -32 the lowest (level 0); a compliant server only sends
+/// Tight-JPEG rectangles when the client advertises a quality level. -26 is
+/// level 6, a quality-leaning default for photo-heavy desktops.
+pub const ENC_TIGHT_JPEG_QLVL: i32 = -26;
 pub const ENC_ZRLE: i32 = 16;
 pub const ENC_DESKTOP_SIZE: i32 = -223;
 pub const ENC_EXTENDED_DESKTOP_SIZE: i32 = -308;
 
 /// Encodings requested from the server, most preferred first.
 pub const REQUESTED_ENCODINGS: &[i32] = &[
+    ENC_TIGHT,
+    ENC_TIGHT_JPEG_QLVL,
     ENC_ZRLE,
     ENC_HEXTILE,
     ENC_COPY_RECT,
@@ -34,6 +42,8 @@ pub const MAX_CUT_TEXT: usize = 1 << 20;
 const MAX_ZRLE_COMPRESSED: usize = 64 << 20;
 /// Worst case decoded size of one 64x64 ZRLE tile (plain RLE with 1-pixel runs, 4 bytes each).
 const ZRLE_TILE_WORST: usize = 64 * 64 * 4 + 16;
+/// Tight basic data smaller than this is sent raw, without a length prefix.
+const TIGHT_MIN_TO_COMPRESS: usize = 12;
 const MAX_NAME: usize = 4096;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -88,6 +98,9 @@ impl Region {
 pub struct Decoder {
     format: PixelFormat,
     zrle: Decompress,
+    /// The four zlib streams of the Tight encoding, shared across rectangles
+    /// and reset per the compression-control byte (NOTE1).
+    tight: [Decompress; 4],
 }
 
 impl Decoder {
@@ -95,6 +108,7 @@ impl Decoder {
         Self {
             format,
             zrle: Decompress::new(true),
+            tight: std::array::from_fn(|_| Decompress::new(true)),
         }
     }
 
@@ -187,6 +201,7 @@ impl Decoder {
             ENC_RAW => self.raw(rd, screen, region).await?,
             ENC_COPY_RECT => copy_rect(rd, screen, region).await?,
             ENC_HEXTILE => self.hextile(rd, screen, region).await?,
+            ENC_TIGHT => self.tight(rd, screen, region).await?,
             ENC_ZRLE => self.zrle(rd, screen, region).await?,
             other => return Err(bad(format!("unsupported encoding {other}"))),
         }
@@ -319,6 +334,357 @@ impl Decoder {
         inflate(&mut self.zrle, &compressed, &mut data, cap)?;
         decode_zrle(&data, &self.format, screen, r)
     }
+
+    /// Tight encoding: a compression-control byte, then Fill, JPEG or Basic data.
+    /// Spec: Tight Protocol Specification §1.7.6.7.
+    async fn tight<R: AsyncRead + Unpin>(
+        &mut self,
+        rd: &mut R,
+        screen: &mut Screen,
+        r: Region,
+    ) -> Result<(), SessionError> {
+        let ctrl = rd.read_u8().await.map_err(lost)?;
+        // NOTE1: reset the indicated zlib streams even for Fill and JPEG rectangles.
+        for (i, z) in self.tight.iter_mut().enumerate() {
+            if ctrl & (1 << i) != 0 {
+                z.reset(true);
+            }
+        }
+        match ctrl >> 4 {
+            0x8 => self.tight_fill(rd, screen, r).await,
+            0x9 => self.tight_jpeg(rd, screen, r).await,
+            top if top <= 0x7 => self.tight_basic(rd, screen, r, ctrl).await,
+            _ => Err(bad(format!(
+                "invalid Tight compression-control byte {ctrl:#04x}"
+            ))),
+        }
+    }
+
+    /// Tight pixel size: three bytes (R, G, B) for 32 bpp true colour with
+    /// 8-bit components, otherwise the same as a normal pixel (§1.7.6.7 TPIXEL).
+    fn tpixel_bytes(&self) -> usize {
+        if self.format.bits_per_pixel == 32
+            && self.format.depth == 24
+            && self.format.max == [255, 255, 255]
+        {
+            3
+        } else {
+            self.format.bytes()
+        }
+    }
+
+    /// Convert one TPIXEL to opaque RGBA. The three-byte form has a fixed R, G, B
+    /// wire order and must not pass through `PixelFormat::read` (little endian).
+    fn tpixel_to_rgba(&self, px: &[u8]) -> [u8; 4] {
+        match px.len() {
+            3 => [px[0], px[1], px[2], 255],
+            n => self.format.to_rgba(self.format.read(px, n)),
+        }
+    }
+
+    /// FillCompression: one TPIXEL applies to the whole rectangle. Even an empty
+    /// rectangle carries the pixel, which is read to keep the stream in sync.
+    async fn tight_fill<R: AsyncRead + Unpin>(
+        &mut self,
+        rd: &mut R,
+        screen: &mut Screen,
+        r: Region,
+    ) -> Result<(), SessionError> {
+        let mut px = vec![0u8; self.tpixel_bytes()];
+        rd.read_exact(&mut px).await.map_err(lost)?;
+        screen.display.fill_rect(r.rect(), self.tpixel_to_rgba(&px));
+        Ok(())
+    }
+
+    /// BasicCompression: an optional filter id, a raw palette for PaletteFilter,
+    /// then the filtered data (raw when smaller than 12 bytes, else a compact
+    /// length plus a zlib stream that must inflate to exactly the filtered size).
+    async fn tight_basic<R: AsyncRead + Unpin>(
+        &mut self,
+        rd: &mut R,
+        screen: &mut Screen,
+        r: Region,
+        ctrl: u8,
+    ) -> Result<(), SessionError> {
+        let fmt = self.format;
+        let tp = self.tpixel_bytes();
+        let (w, h) = (r.w as usize, r.h as usize);
+        // The filter-id byte is only present when bit 6 (read-filter-id) is set;
+        // otherwise the CopyFilter is assumed.
+        let filter = if ctrl & 0x40 != 0 {
+            rd.read_u8().await.map_err(lost)?
+        } else {
+            0
+        };
+        let mut palette: Vec<[u8; 4]> = Vec::new();
+        let expected = match filter {
+            0 => w * h * tp,
+            1 => {
+                let n1 = rd.read_u8().await.map_err(lost)?;
+                if n1 == 0 {
+                    return Err(bad("Tight palette needs 2 to 256 colours"));
+                }
+                let n = usize::from(n1) + 1;
+                // The palette is sent raw, before the (possibly compressed) indices.
+                let mut raw = vec![0u8; n * tp];
+                rd.read_exact(&mut raw).await.map_err(lost)?;
+                palette = raw
+                    .chunks_exact(tp)
+                    .map(|p| self.tpixel_to_rgba(p))
+                    .collect();
+                if n == 2 {
+                    // One bit per pixel, each row padded to a byte boundary.
+                    h * w.div_ceil(8)
+                } else {
+                    w * h
+                }
+            }
+            2 => {
+                if fmt.bytes() == 1 {
+                    return Err(bad("Tight GradientFilter needs 16 or 32 bits per pixel"));
+                }
+                w * h * tp
+            }
+            other => return Err(bad(format!("Tight filter id {other} is not valid"))),
+        };
+        let stream = usize::from((ctrl >> 4) & 3);
+        let data = self.tight_payload(rd, expected, stream).await?;
+        match filter {
+            0 => self.tight_put_copy(screen, r, &data, tp),
+            1 => self.tight_put_palette(screen, r, &data, &palette, w, h),
+            _ => self.tight_put_gradient(screen, r, &data, tp),
+        }?;
+        screen.display.mark_dirty(r.rect());
+        Ok(())
+    }
+
+    /// The filtered pixel data of a basic rectangle, exactly `expected` bytes.
+    async fn tight_payload<R: AsyncRead + Unpin>(
+        &mut self,
+        rd: &mut R,
+        expected: usize,
+        stream: usize,
+    ) -> Result<Vec<u8>, SessionError> {
+        if expected < TIGHT_MIN_TO_COMPRESS {
+            let mut data = vec![0u8; expected];
+            rd.read_exact(&mut data).await.map_err(lost)?;
+            return Ok(data);
+        }
+        let len = read_compact_length(rd).await?;
+        // The compact length itself caps the payload at 2^22-1 bytes and `take`
+        // bounds the read, so a lying length cannot force a huge allocation.
+        let mut compressed = Vec::new();
+        (&mut *rd)
+            .take(len as u64)
+            .read_to_end(&mut compressed)
+            .await
+            .map_err(lost)?;
+        if compressed.len() != len {
+            return Err(lost(std::io::ErrorKind::UnexpectedEof.into()));
+        }
+        // Pin the capacity to `expected`: `decompress_vec` never grows the
+        // vector, so the capacity doubles as the decompression-bomb ceiling.
+        let mut data = Vec::with_capacity(expected);
+        inflate_exact(&mut self.tight[stream], &compressed, &mut data, expected)?;
+        Ok(data)
+    }
+
+    /// CopyFilter: TPIXELs in raster order.
+    fn tight_put_copy(
+        &self,
+        screen: &mut Screen,
+        r: Region,
+        data: &[u8],
+        tp: usize,
+    ) -> Result<(), SessionError> {
+        let (w, h) = (r.w as usize, r.h as usize);
+        let stride = w * tp;
+        let mut rgba_row = vec![0u8; w * 4];
+        for dy in 0..h {
+            let row = &data[dy * stride..(dy + 1) * stride];
+            for (dx, px) in row.chunks_exact(tp).enumerate() {
+                let rgba = self.tpixel_to_rgba(px);
+                let o = dx * 4;
+                rgba_row[o..o + 4].copy_from_slice(&rgba);
+            }
+            screen.display.put_row_raw(r.x, r.y + dy as u32, &rgba_row);
+        }
+        Ok(())
+    }
+
+    /// PaletteFilter: indices into the raw palette, one bit or eight bits each.
+    fn tight_put_palette(
+        &self,
+        screen: &mut Screen,
+        r: Region,
+        data: &[u8],
+        palette: &[[u8; 4]],
+        w: usize,
+        h: usize,
+    ) -> Result<(), SessionError> {
+        let one_bit = palette.len() == 2;
+        let row_bytes = if one_bit { w.div_ceil(8) } else { w };
+        let mut rgba_row = vec![0u8; w * 4];
+        for dy in 0..h {
+            let row = &data[dy * row_bytes..(dy + 1) * row_bytes];
+            for dx in 0..w {
+                let index = if one_bit {
+                    // Most significant bit is the leftmost pixel.
+                    usize::from((row[dx / 8] >> (7 - dx % 8)) & 1)
+                } else {
+                    usize::from(row[dx])
+                };
+                let rgba = *palette
+                    .get(index)
+                    .ok_or_else(|| bad("Tight palette index out of range"))?;
+                let o = dx * 4;
+                rgba_row[o..o + 4].copy_from_slice(&rgba);
+            }
+            screen.display.put_row_raw(r.x, r.y + dy as u32, &rgba_row);
+        }
+        Ok(())
+    }
+
+    /// GradientFilter: each component was stored as `V - clamp(V_left + V_up -
+    /// V_upleft, 0, MAX)`; reconstruct in raster order with per-component
+    /// modular arithmetic (the difference is stored modulo MAX+1).
+    fn tight_put_gradient(
+        &self,
+        screen: &mut Screen,
+        r: Region,
+        data: &[u8],
+        tp: usize,
+    ) -> Result<(), SessionError> {
+        let fmt = self.format;
+        let (w, h) = (r.w as usize, r.h as usize);
+        let stride = w * tp;
+        let mut prev = vec![0u8; stride];
+        let mut cur = vec![0u8; stride];
+        let mut rgba_row = vec![0u8; w * 4];
+        if tp == 3 {
+            // 32 bpp true colour: the TPIXEL bytes are R, G, B, each 8 bits.
+            for dy in 0..h {
+                let d = &data[dy * stride..(dy + 1) * stride];
+                for dx in 0..w {
+                    let o = dx * 3;
+                    for i in 0..3 {
+                        let left = if dx > 0 { u32::from(cur[o - 3 + i]) } else { 0 };
+                        let up = if dy > 0 { u32::from(prev[o + i]) } else { 0 };
+                        let upleft = if dx > 0 && dy > 0 {
+                            u32::from(prev[o - 3 + i])
+                        } else {
+                            0
+                        };
+                        let p = left.saturating_add(up).saturating_sub(upleft).min(255);
+                        let v = (u32::from(d[o + i]) + p) % 256;
+                        cur[o + i] = v as u8;
+                    }
+                    let o4 = dx * 4;
+                    rgba_row[o4..o4 + 4].copy_from_slice(&[cur[o], cur[o + 1], cur[o + 2], 255]);
+                }
+                std::mem::swap(&mut prev, &mut cur);
+                screen.display.put_row_raw(r.x, r.y + dy as u32, &rgba_row);
+            }
+        } else {
+            // Packed pixel: per-component reconstruction via the pixel format.
+            for dy in 0..h {
+                let d = &data[dy * stride..(dy + 1) * stride];
+                for dx in 0..w {
+                    let o = dx * tp;
+                    let dv = fmt.read(&d[o..o + tp], tp);
+                    let lv = if dx > 0 {
+                        fmt.read(&cur[o - tp..o], tp)
+                    } else {
+                        0
+                    };
+                    let uv = if dy > 0 {
+                        fmt.read(&prev[o..o + tp], tp)
+                    } else {
+                        0
+                    };
+                    let ulv = if dx > 0 && dy > 0 {
+                        fmt.read(&prev[o - tp..o], tp)
+                    } else {
+                        0
+                    };
+                    let mut value = 0u32;
+                    for i in 0..3 {
+                        let max = u32::from(fmt.max[i]);
+                        let shift = u32::from(fmt.shift[i]);
+                        let comp = |v: u32| (v >> shift) & max;
+                        let p = comp(lv)
+                            .saturating_add(comp(uv))
+                            .saturating_sub(comp(ulv))
+                            .min(max);
+                        let v = (comp(dv) + p) % (max + 1);
+                        value |= v << shift;
+                    }
+                    cur[o..o + tp].copy_from_slice(&value.to_le_bytes()[..tp]);
+                    let rgba = fmt.to_rgba(value);
+                    let o4 = dx * 4;
+                    rgba_row[o4..o4 + 4].copy_from_slice(&rgba);
+                }
+                std::mem::swap(&mut prev, &mut cur);
+                screen.display.put_row_raw(r.x, r.y + dy as u32, &rgba_row);
+            }
+        }
+        Ok(())
+    }
+
+    /// JpegCompression: a compact length, then a complete JFIF stream whose
+    /// dimensions must equal the rectangle (checked before any pixel memory).
+    async fn tight_jpeg<R: AsyncRead + Unpin>(
+        &mut self,
+        rd: &mut R,
+        screen: &mut Screen,
+        r: Region,
+    ) -> Result<(), SessionError> {
+        let len = read_compact_length(rd).await?;
+        let mut data = Vec::new();
+        (&mut *rd)
+            .take(len as u64)
+            .read_to_end(&mut data)
+            .await
+            .map_err(lost)?;
+        if data.len() != len {
+            return Err(lost(std::io::ErrorKind::UnexpectedEof.into()));
+        }
+        if r.w == 0 || r.h == 0 {
+            return Ok(());
+        }
+        let mut decoder = jpeg_decoder::Decoder::new(std::io::Cursor::new(&data));
+        decoder
+            .read_info()
+            .map_err(|_| bad("invalid Tight JPEG stream"))?;
+        let info = decoder
+            .info()
+            .ok_or_else(|| bad("invalid Tight JPEG header"))?;
+        if info.width as u32 != r.w || info.height as u32 != r.h {
+            return Err(bad(format!(
+                "Tight JPEG is {}x{} but the rectangle is {}x{}",
+                info.width, info.height, r.w, r.h
+            )));
+        }
+        // jpeg-decoder's default output is RGB24; JPEG carries no alpha channel.
+        let rgb = decoder
+            .decode()
+            .map_err(|_| bad("invalid Tight JPEG frame"))?;
+        if rgb.len() != r.w as usize * r.h as usize * 3 {
+            return Err(bad("Tight JPEG buffer size"));
+        }
+        let stride = r.w as usize * 3;
+        let mut rgba_row = vec![0u8; r.w as usize * 4];
+        for dy in 0..r.h as usize {
+            let row = &rgb[dy * stride..(dy + 1) * stride];
+            for (dx, px) in row.as_chunks::<3>().0.iter().enumerate() {
+                let o = dx * 4;
+                rgba_row[o..o + 4].copy_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            screen.display.put_row_raw(r.x, r.y + dy as u32, &rgba_row);
+        }
+        screen.display.mark_dirty(r.rect());
+        Ok(())
+    }
 }
 
 async fn copy_rect<R: AsyncRead + Unpin>(
@@ -374,6 +740,58 @@ fn inflate(
             return Ok(());
         }
     }
+}
+
+/// Compact length per Tight spec §1.7.6.7: one to three bytes, the high bit of
+/// every byte but the last signalling continuation. The encoding itself caps
+/// the value at 2^22-1, so no separate ceiling is needed.
+async fn read_compact_length<R: AsyncRead + Unpin>(rd: &mut R) -> Result<usize, SessionError> {
+    let b0 = rd.read_u8().await.map_err(lost)?;
+    if b0 & 0x80 == 0 {
+        return Ok(usize::from(b0));
+    }
+    let b1 = rd.read_u8().await.map_err(lost)?;
+    if b1 & 0x80 == 0 {
+        return Ok(usize::from(b0 & 0x7f) | (usize::from(b1) << 7));
+    }
+    let b2 = rd.read_u8().await.map_err(lost)?;
+    Ok(usize::from(b0 & 0x7f) | (usize::from(b1 & 0x7f) << 7) | (usize::from(b2) << 14))
+}
+
+/// Inflate a Tight zlib stream into exactly `expected` bytes. `out` must have
+/// spare capacity for `expected` bytes: `decompress_vec` never grows the
+/// vector, so that capacity doubles as the decompression-bomb ceiling.
+fn inflate_exact(
+    z: &mut Decompress,
+    input: &[u8],
+    out: &mut Vec<u8>,
+    expected: usize,
+) -> Result<(), SessionError> {
+    let start_in = z.total_in();
+    loop {
+        let used = (z.total_in() - start_in) as usize;
+        if used >= input.len() || out.len() >= expected {
+            break;
+        }
+        let before = (z.total_in(), z.total_out());
+        let status = z
+            .decompress_vec(&input[used..], out, FlushDecompress::Sync)
+            .map_err(|e| bad(format!("invalid Tight zlib stream: {e}")))?;
+        if matches!(status, ZStatus::StreamEnd) {
+            break;
+        }
+        if (z.total_in(), z.total_out()) == before {
+            // No progress: the final length check reports the exact failure.
+            break;
+        }
+    }
+    if out.len() != expected {
+        return Err(bad(format!(
+            "Tight zlib stream produced {} bytes, expected {expected}",
+            out.len()
+        )));
+    }
+    Ok(())
 }
 
 struct Cursor<'a> {
