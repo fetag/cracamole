@@ -221,4 +221,39 @@ mod tests {
             assert!(asset.mime.starts_with(expected), "{}", asset.path);
         }
     }
+
+    #[test]
+    fn rdp_editor_defaults_security_to_nla() {
+        let html = std::str::from_utf8(INDEX).expect("index.html must be UTF-8");
+        let select_start = html
+            .find("id=\"f-security\"")
+            .expect("RDP security <select> must exist in index.html");
+        let select_end = html[select_start..]
+            .find("</select>")
+            .expect("RDP security <select> must be closed");
+        let select = &html[select_start..select_start + select_end];
+        let first_option = select
+            .split("<option ")
+            .nth(1)
+            .expect("RDP security <select> must have options");
+        assert!(
+            first_option.starts_with("value=\"nla\""),
+            "first RDP security option must be nla, got: {first_option}"
+        );
+        assert!(
+            !select.contains("selected"),
+            "no non-default RDP security option should override nla: {select}"
+        );
+
+        let editor = std::str::from_utf8(find("js/views/editor.js").unwrap().body)
+            .expect("editor.js must be UTF-8");
+        assert!(
+            editor.contains("f.elements.security.value = params.security || 'nla';"),
+            "editor.js must default unset RDP security mode to 'nla'"
+        );
+        assert!(
+            !editor.contains("params.security || 'any'"),
+            "editor.js must not fall back to 'any' for RDP security mode"
+        );
+    }
 }

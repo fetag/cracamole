@@ -17,8 +17,8 @@ services:
       CRACAMOLE_TURN_URL: ${CRACAMOLE_TURN_URL:-}
       CRACAMOLE_TURN_USER: ${CRACAMOLE_TURN_USER:-}
       CRACAMOLE_TURN_CRED: ${CRACAMOLE_TURN_CRED:-}
-    ports: ["127.0.0.1:8080:8080"]
-    volumes: ["connections:/data"]
+    ports: ["${CRACAMOLE_PUBLISH_ADDR:-127.0.0.1}:8080:8080"]
+    volumes: ["${CRACAMOLE_HOST_DATA_DIR:-./data}:/data"]
     mem_limit: 1536m
     pids_limit: 128
     read_only: true
@@ -28,9 +28,9 @@ services:
 
   # Optional TURN relay for WebRTC over the internet (D-13): browsers that
   # reach cracamole through a reverse proxy / NAT cannot reach its UDP media
-  # directly, so the media is relayed through coturn. Forward UDP+TCP 3478 from
-  # your public entry point (router / NPM) to this host, and set
-  # CRACAMOLE_TURN_* in .env (see docker/turnserver.conf and README).
+  # directly, so the media is relayed through coturn. Forward the relay port
+  # range (UDP) from your public entry point (router / NPM) to this host, and
+  # set CRACAMOLE_TURN_* in .env (see docker/turnserver.conf and README).
   # Comment this service out if you only use WebRTC on a direct LAN.
   coturn:
     image: coturn/coturn:latest
@@ -41,6 +41,3 @@ services:
     volumes:
       - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
     restart: unless-stopped
-
-volumes:
-  connections:

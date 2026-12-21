@@ -59,7 +59,7 @@ impl Prompter {
                 } => {
                     self.size = Some((cols, rows, width_px, height_px));
                 }
-                RemoteCmd::Data(d) => {
+                RemoteCmd::Data(d) | RemoteCmd::SecretData(d) => {
                     for b in d {
                         match b {
                             b'\r' | b'\n' => {

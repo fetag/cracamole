@@ -52,6 +52,10 @@ where
                             }
                             r
                         }
+                        RemoteCmd::SecretData(d) => {
+                            let encoded = encoding.encode_input(&d, backspace)?;
+                            wr.write_all(&escape_data(&encoded)).await
+                        }
                         RemoteCmd::Resize { cols, rows, .. } => {
                             let bytes = neg.resize(cols, rows);
                             if bytes.is_empty() { Ok(()) } else { wr.write_all(&bytes).await }

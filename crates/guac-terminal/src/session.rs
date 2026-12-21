@@ -19,6 +19,8 @@ use tokio::time::Instant;
 pub enum RemoteCmd {
     /// Bytes typed/pasted by the user, or emulator replies.
     Data(Vec<u8>),
+    /// Sensitive bytes (such as an auto-login password) that must be sent without local echo.
+    SecretData(Vec<u8>),
     /// The visible grid changed size (also pixel size, for protocols that report it).
     Resize {
         cols: u16,
@@ -40,6 +42,8 @@ pub struct RemoteIo {
 pub struct FilterOutput {
     /// Bytes to send to the remote (e.g. an auto-login username).
     pub send: Vec<u8>,
+    /// Suppress local echo when sending [`Self::send`] (e.g. an auto-login password).
+    pub suppress_echo: bool,
     /// Allow the terminal to start rendering and accepting input.
     pub start: bool,
     /// End the session with an error.
@@ -240,7 +244,12 @@ pub async fn run_terminal(
                         if let Some(f) = filter.as_mut() {
                             let out = f.on_remote_data(&bytes);
                             if !out.send.is_empty() {
-                                let _ = remote.to_remote.send(RemoteCmd::Data(out.send)).await;
+                                let cmd = if out.suppress_echo {
+                                    RemoteCmd::SecretData(out.send)
+                                } else {
+                                    RemoteCmd::Data(out.send)
+                                };
+                                let _ = remote.to_remote.send(cmd).await;
                             }
                             if out.start {
                                 term.set_started(true);

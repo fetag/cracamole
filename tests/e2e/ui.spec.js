@@ -86,6 +86,7 @@ test('ui: first run guides to the first host and opens the editor for the chosen
   const form = page.locator('#connection-form');
   await expect(form.getByRole('radio', { name: 'RDP', exact: true })).toBeChecked();
   await expect(form.getByLabel('網域（可選）')).toBeVisible();
+  await expect(form.getByLabel('安全性')).toHaveValue('nla');
   await expect(form.getByLabel('主機金鑰（known_hosts）')).toBeHidden();
   await expect(form.getByLabel('連接埠')).toHaveAttribute('placeholder', '3389');
 });

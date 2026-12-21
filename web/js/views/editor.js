@@ -202,7 +202,7 @@ export function openEditor(connection = null, protocol = null) {
     f.elements[name].value = params[name] || '';
   }
   fillOptions(f, params, Boolean(connection));
-  f.elements.security.value = params.security || 'any';
+  f.elements.security.value = params.security || 'nla';
   f.elements['ignore-cert'].checked = params['ignore-cert'] === 'true';
   fillSecretHints(connection);
   applyProtocol();

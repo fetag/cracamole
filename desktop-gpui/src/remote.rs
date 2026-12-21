@@ -265,9 +265,8 @@ pub const CTRL_ALT_DEL: [(u32, bool); 6] = [
 /// 字元 → X11 keysym（Latin-1 直接對應，其餘用 Unicode keysym）。
 pub fn char_keysym(c: char) -> u32 {
     match c {
-        '
-' | '' => 0xff0d,
-        '	' => 0xff09,
+        '\n' | '\r' => 0xff0d,
+        '\t' => 0xff09,
         c if (c as u32) <= 0xff => c as u32,
         c => 0x0100_0000 | c as u32,
     }

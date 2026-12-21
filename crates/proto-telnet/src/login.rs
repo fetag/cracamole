@@ -68,6 +68,7 @@ impl LoginFilter {
                 if let Some(p) = &self.password {
                     out.send.extend_from_slice(p.as_bytes());
                     out.send.push(b'\r');
+                    out.suppress_echo = true;
                 }
                 // After the password is sent neither prompt is searched for again.
                 self.username_re = None;

@@ -2257,3 +2257,263 @@ async fn web_tunnel_large_binary_frame_is_not_write_buffer_blocked() {
         "band payload must arrive intact"
     );
 }
+
+struct GatedBody {
+    polled: Arc<std::sync::atomic::AtomicBool>,
+    started: Option<tokio::sync::oneshot::Sender<()>>,
+    release: Option<tokio::sync::oneshot::Receiver<Vec<u8>>>,
+}
+
+impl futures_util::Stream for GatedBody {
+    type Item = Result<Vec<u8>, std::io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.polled.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(started) = self.started.take() {
+            let _ = started.send(());
+        }
+        let Some(rx) = self.release.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+        match std::future::Future::poll(std::pin::Pin::new(rx), cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Ok(chunk)) => {
+                self.release = None;
+                std::task::Poll::Ready(Some(Ok(chunk)))
+            }
+            std::task::Poll::Ready(Err(_)) => {
+                self.release = None;
+                std::task::Poll::Ready(None)
+            }
+        }
+    }
+}
+
+fn tracked_body(payload: Vec<u8>) -> (Body, Arc<std::sync::atomic::AtomicBool>) {
+    let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let _ = tx.send(payload);
+    let body = Body::from_stream(GatedBody {
+        polled: polled.clone(),
+        started: None,
+        release: Some(rx),
+    });
+    (body, polled)
+}
+
+#[tokio::test]
+async fn authenticated_json_endpoints_reject_before_reading_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = app(
+        dir.path(),
+        "127.0.0.1:1".parse().unwrap(),
+        CancellationToken::new(),
+    )
+    .await;
+    let cookie = login(&service).await;
+    let (_, _, created) = call(
+        &service,
+        "POST",
+        "/api/connections",
+        Some(draft()),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    let update_path = format!("/api/connections/{}", created["id"].as_str().unwrap());
+
+    let endpoints = [
+        ("POST", "/api/connections"),
+        ("PUT", update_path.as_str()),
+        ("POST", "/api/connections/rename-group"),
+        ("POST", "/api/connections/export"),
+        ("POST", "/api/connections/import-preview"),
+        ("POST", "/api/connections/import"),
+        ("POST", "/api/identity-probe"),
+    ];
+
+    for (method, path) in endpoints {
+        // Unauthenticated malformed/oversized body must be rejected with 401 before polling body.
+        let payload = if path.contains("import") {
+            vec![b'x'; 7 * 1024 * 1024]
+        } else {
+            b"{malformed-json".to_vec()
+        };
+        let (body, polled) = tracked_body(payload.clone());
+        let response = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("host", "localhost")
+                    .header("origin", "http://localhost")
+                    .header("content-type", "application/json")
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "{method} {path}"
+        );
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json, json!({"error": "請先登入"}));
+        assert!(
+            !polled.load(std::sync::atomic::Ordering::SeqCst),
+            "{method} {path} polled body before auth"
+        );
+
+        // Authenticated cross-origin request must be rejected with 403 before polling body.
+        let (body, polled) = tracked_body(payload);
+        let response = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("host", "localhost")
+                    .header("origin", "https://attacker.invalid")
+                    .header("content-type", "application/json")
+                    .header("cookie", &cookie)
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json, json!({"error": "來源驗證失敗"}));
+        assert!(
+            !polled.load(std::sync::atomic::Ordering::SeqCst),
+            "{method} {path} polled body before same-origin check"
+        );
+    }
+}
+
+#[tokio::test]
+async fn import_endpoints_enforce_concurrency_limit_before_reading_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = app(
+        dir.path(),
+        "127.0.0.1:1".parse().unwrap(),
+        CancellationToken::new(),
+    )
+    .await;
+    let cookie = login(&service).await;
+
+    let mut started_rxs = Vec::new();
+    let mut release_txs = Vec::new();
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let path = if i % 2 == 0 {
+            "/api/connections/import-preview"
+        } else {
+            "/api/connections/import"
+        };
+        let polled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let body = Body::from_stream(GatedBody {
+            polled,
+            started: Some(started_tx),
+            release: Some(release_rx),
+        });
+        let req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("host", "localhost")
+            .header("origin", "http://localhost")
+            .header("content-type", "application/json")
+            .header("cookie", &cookie)
+            .body(body)
+            .unwrap();
+        let svc = service.clone();
+        handles.push(tokio::spawn(async move { svc.oneshot(req).await.unwrap() }));
+        started_rxs.push(started_rx);
+        release_txs.push(release_tx);
+    }
+
+    for rx in started_rxs {
+        tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    // All import permits are in use; additional requests must fail with 429 before reading body.
+    for path in ["/api/connections/import", "/api/connections/import-preview"] {
+        let (body, polled) = tracked_body(b"{\"content\":\"ssh://overflow.example\"}".to_vec());
+        let response = service
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(path)
+                    .header("host", "localhost")
+                    .header("origin", "http://localhost")
+                    .header("content-type", "application/json")
+                    .header("cookie", &cookie)
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS, "{path}");
+        let bytes = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json, json!({"error": "匯入作業忙碌，請稍後再試"}));
+        assert!(
+            !polled.load(std::sync::atomic::Ordering::SeqCst),
+            "{path} polled body despite concurrency limit"
+        );
+    }
+
+    // Release all in-flight bodies (including one invalid JSON payload to verify permit cleanup).
+    for (i, tx) in release_txs.into_iter().enumerate() {
+        let payload = if i == 3 {
+            b"{invalid-json".to_vec()
+        } else {
+            json!({"content": format!("ssh://host{i}.example")})
+                .to_string()
+                .into_bytes()
+        };
+        tx.send(payload).unwrap();
+    }
+
+    for (i, handle) in handles.into_iter().enumerate() {
+        let response = tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = match i {
+            0 | 2 => StatusCode::OK,
+            1 => StatusCode::CREATED,
+            3 => StatusCode::BAD_REQUEST,
+            _ => unreachable!(),
+        };
+        assert_eq!(response.status(), expected, "in-flight request {i}");
+    }
+
+    let (status, _, preview) = call(
+        &service,
+        "POST",
+        "/api/connections/import-preview",
+        Some(json!({"content": "ssh://after.example"})),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        preview["connections"][0]["params"]["hostname"],
+        "after.example"
+    );
+}
