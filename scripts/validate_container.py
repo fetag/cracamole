@@ -31,7 +31,8 @@ class Client:
 
     def recv(self):
         while True:
-            result = instruction(self.buffer)
+            # 本專案的 MAX_ELEMENT_LEN 大於 C 版的預設上限 8192。
+            result = instruction(self.buffer, 65536)
             if result:
                 elements, used = result
                 self.buffer = self.buffer[used:]
