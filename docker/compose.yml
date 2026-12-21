@@ -35,7 +35,9 @@ services:
   coturn:
     image: coturn/coturn:latest
     network_mode: host
-    command: ["-n", "-c", "/etc/coturn/turnserver.conf"]
+    # --no-cli (long form): the image's entrypoint expands args with
+    # `eval "echo $i"`, which would swallow a bare `-n` (echo's own flag).
+    command: ["--no-cli", "-c", "/etc/coturn/turnserver.conf"]
     volumes:
       - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
     restart: unless-stopped

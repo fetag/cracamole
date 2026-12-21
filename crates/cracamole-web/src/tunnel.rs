@@ -303,6 +303,12 @@ pub async fn webrtc_signal(
         tracing::warn!("webrtc signal: answer failed: {e}");
         ApiError::new(StatusCode::BAD_GATEWAY, "WebRTC 協商失敗")
     })?;
+    tracing::info!(
+        "webrtc answer candidates: host={} srflx={} relay={}",
+        answer.sdp.contains("typ host"),
+        answer.sdp.contains("typ srflx"),
+        answer.sdp.contains("typ relay")
+    );
     // Store the session and wake the pump. If a concurrent signal raced us to
     // the same entry, close the session we built and report the conflict.
     if entry.store_rtc(Arc::clone(&rtc)).is_err() {
