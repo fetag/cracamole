@@ -314,17 +314,16 @@ async fn vnc_desktop_reaches_the_media_channel_as_h264() {
         // tolerates the same choice).
         let green = [0u8, 255, 0, 255];
         let rgba: Vec<u8> = green.iter().cycle().take(16 * 12 * 4).copied().collect();
-        s.write_all(&update(&[rect(
-            8,
-            6,
-            16,
-            12,
-            7,
-            &jpeg_body(&rgba, 16, 12, 0x90),
-        )]))
-        .await
-        .unwrap();
-        read_client_message(&mut s).await;
+        let reply = update(&[rect(8, 6, 16, 12, 7, &jpeg_body(&rgba, 16, 12, 0x90))]);
+        s.set_nodelay(true).unwrap();
+        let sent_at = tokio::time::Instant::now();
+        s.write_all(&reply).await.unwrap();
+        let request = read_client_message(&mut s).await;
+        assert_eq!(request, [3, 1, 0, 0, 0, 0, 0, 32, 0, 24]);
+        assert!(
+            sent_at.elapsed() >= Duration::from_millis(33),
+            "a fast reply must not trigger an immediate next pull"
+        );
     })
     .await;
     let (media_tx, mut media_rx) = mpsc::channel(16);

@@ -28,6 +28,8 @@ use tokio::time::Instant;
 /// Idle heartbeat: keep the tunnel alive (and prove liveness to the client)
 /// even while the desktop is static.
 const HEARTBEAT: Duration = Duration::from_secs(5);
+/// Full-desktop H.264 encodes are capped at about 30 fps, independently of Guacamole ACKs.
+const VIDEO_INTERVAL: Duration = Duration::from_millis(34);
 /// Window resizes are coalesced: the desktop is resized once the browser size settles.
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(300);
 const RESIZE_RETRY: Duration = Duration::from_millis(500);
@@ -36,6 +38,33 @@ const EVENT_QUEUE: usize = 8;
 
 fn session_error(e: impl std::fmt::Display) -> SessionError {
     SessionError::plugin(Status::UpstreamError, format!("RDP session error: {e}"))
+}
+
+/// The video encoder factory wired into every H.264 pipeline the session
+/// builds. Production always uses the hardware-or-software auto selector
+/// (`proto_media::preferred_video_encoder`); the `test-util` feature
+/// swaps in the process-wide override so the cancellation regression
+/// test can drive the media path with a deliberately delayed encoder.
+#[cfg(not(feature = "test-util"))]
+fn video_encoder_factory() -> fn(u32, u32) -> Option<Box<dyn proto_media::VideoEncoder>> {
+    proto_media::preferred_video_encoder
+}
+
+#[cfg(feature = "test-util")]
+fn video_encoder_factory() -> fn(u32, u32) -> Option<Box<dyn proto_media::VideoEncoder>> {
+    crate::video_factory_test::get()
+}
+
+async fn video_due(dirty: bool, last_frame: Option<Instant>) {
+    if !dirty {
+        std::future::pending::<()>().await;
+    }
+    if let Some(last) = last_frame {
+        let deadline = last + VIDEO_INTERVAL;
+        if Instant::now() < deadline {
+            tokio::time::sleep_until(deadline).await;
+        }
+    }
 }
 
 pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), SessionError> {
@@ -164,6 +193,60 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
                     tail.note_sync(Instant::now());
                 }
             }
+            _ = video_due(dirty, last_frame), if webrtc_video => {
+                // Once due, prioritize media over always-ready input or PDUs.
+                // Until then graphics updates coalesce in the decoded desktop.
+                if video.is_none() {
+                    // The hardware factory is lazy and non-blocking: it
+                    // hands back an isolated-worker proxy (probe, encoder
+                    // construction and every FFI call run off the session
+                    // task under bounded timeouts; the probe is cached per
+                    // process). Every failure falls back to the built-in
+                    // software encoder.
+                    video = Some(
+                        VideoPipeline::with_preferred_encoder(
+                            u32::from(image.width()),
+                            u32::from(image.height()),
+                            video_encoder_factory(),
+                        )
+                        .map_err(|e| session_error(format!("H.264 encoder setup failed: {e}")))?,
+                    );
+                }
+                // The encode + media handoff runs under its own
+                // cancellation gate: once this branch's future completed,
+                // the outer select's other branches (including
+                // `cancelled`) stop being polled, so an encoder whose
+                // response is delayed (the hardware path's bounded
+                // budgets: 3 s startup, 2 s per frame) would otherwise
+                // hold the session past a cancel. On cancellation the
+                // session leaves without queueing another frame on the
+                // (possibly wedged) encoder.
+                let handoff = async {
+                    let frame = video
+                        .as_mut()
+                        .expect("pipeline initialized above")
+                        .encode_frame(
+                            image.data(),
+                            usize::from(image.width()),
+                            usize::from(image.height()),
+                        )
+                        .await
+                        .map_err(|e| session_error(format!("H.264 encoding failed: {e}")))?;
+                    // Await every encoded access unit in order; later
+                    // P-frames may depend on it.
+                    ctx.tx.send_media(Bytes::from(frame.data)).await
+                };
+                tokio::select! {
+                    biased;
+                    _ = ctx.tx.cancelled() => {
+                        graceful_shutdown(&mut stage, &mut framed).await;
+                        return Ok(());
+                    }
+                    result = handoff => result?,
+                }
+                last_frame = Some(Instant::now());
+                dirty = false;
+            }
             event = ctx.events.recv() => {
                 let Some(event) = event else { return Ok(()) };
                 if let InputEvent::Resize { width, height } = event {
@@ -199,7 +282,7 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
                 let outputs = stage
                     .process_fastpath_input(&mut image, &events)
                     .map_err(session_error)?;
-                match handle_outputs(outputs, &mut framed, &mut pending).await? {
+                match handle_outputs(outputs, &mut framed, (!webrtc_video).then_some(&mut pending), &mut dirty).await? {
                     Flow::Continue => {}
                     Flow::Terminate => return Ok(()),
                     Flow::Reactivate => {
@@ -213,7 +296,6 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
                         dirty = true;
                     }
                 }
-                dirty |= !pending.is_empty();
             }
             frame = framed.read_pdu() => {
                 let (action, payload) = frame.map_err(|e| {
@@ -223,7 +305,7 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
                 let outputs = stage
                     .process(&mut image, action, &payload, received_at)
                     .map_err(session_error)?;
-                match handle_outputs(outputs, &mut framed, &mut pending).await? {
+                match handle_outputs(outputs, &mut framed, (!webrtc_video).then_some(&mut pending), &mut dirty).await? {
                     Flow::Continue => {}
                     Flow::Terminate => return Ok(()),
                     Flow::Reactivate => {
@@ -237,7 +319,6 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
                         dirty = true;
                     }
                 }
-                dirty |= !pending.is_empty();
             }
             Some(clip_event) = clip_rx.recv() => {
                 // 只記錄事件種類，不記錄剪貼簿內容。
@@ -302,73 +383,46 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
                 // cadence and tail clocks restart here like any other sync.
                 tail.note_sync(Instant::now());
             }
-            _ = frame_due => {
-                if webrtc_video {
-                    // Phase 3 Stage 0c: the client announced WebRTC and the
-                    // session has a media channel, so the decoded full desktop
-                    // goes out as H.264 Annex-B access units — no Guacamole
-                    // image instructions on this path. The dirty rectangles
-                    // exist only for the display flush; drop them so they
-                    // cannot accumulate.
-                    pending.clear();
-                    if video.is_none() {
-                        video = Some(
-                            VideoPipeline::new(u32::from(image.width()), u32::from(image.height()))
-                                .map_err(|e| {
-                                    session_error(format!("H.264 encoder setup failed: {e}"))
-                                })?,
-                        );
-                    }
-                    let pipeline = video.as_mut().expect("pipeline initialized above");
-                    let frame = pipeline
-                        .encode_frame(
-                            image.data(),
-                            usize::from(image.width()),
-                            usize::from(image.height()),
-                        )
-                        .map_err(|e| session_error(format!("H.264 encoding failed: {e}")))?;
-                    ctx.tx.send_media(Bytes::from(frame.data)).await?;
-                } else {
-                    paint(
-                        &mut display,
-                        image.data(),
-                        usize::from(image.width()),
-                        usize::from(image.height()),
-                        &mut pending,
-                    );
-                    if ctx.tx.flush_display(&mut display).await? {
-                        last_frame = Some(Instant::now());
-                        // Sync on a cadence instead of every frame: the frames in
-                        // between stay in flight, so only the sync pays the ack round
-                        // trip. The lag valve rides the same cadence.
-                        if tail.due_sync(Instant::now()) {
-                            ctx.tx.sync().await?;
-                            tail.note_sync(Instant::now());
-                            // The lag valve's outcome is the pacer's congestion
-                            // signal: waiting means the client is falling behind,
-                            // so the flush spacing grows; clear checks shrink it
-                            // back. If the session is already tearing down
-                            // (client gone), wait_lag errors — treat that as
-                            // congested; the loop's cancelled branch ends the
-                            // session on the next iteration either way.
-                            let waited = tokio::select! {
-                                r = ctx.tx.wait_lag(SYNC_INFLIGHT_LIMIT) => r.unwrap_or(true),
-                                _ = tokio::time::sleep(LAG_GIVE_UP) => {
-                                    tracing::warn!(
-                                        "client did not acknowledge frames for {LAG_GIVE_UP:?}; continuing"
-                                    );
-                                    true
-                                }
-                            };
-                            pacer.note_lag_check(waited);
-                        } else {
-                            // This flush stays in flight without a committed
-                            // boundary. Arm the tail deadline (the next cadence
-                            // slot) so a remote that goes silent cannot leave the
-                            // frame uncommitted until the heartbeat; later flushes
-                            // in the same window do not push it back.
-                            tail.note_unsynced_flush(Instant::now());
-                        }
+            _ = frame_due, if !webrtc_video => {
+                paint(
+                    &mut display,
+                    image.data(),
+                    usize::from(image.width()),
+                    usize::from(image.height()),
+                    &mut pending,
+                );
+                if ctx.tx.flush_display(&mut display).await? {
+                    last_frame = Some(Instant::now());
+                    // Sync on a cadence instead of every frame: the frames in
+                    // between stay in flight, so only the sync pays the ack round
+                    // trip. The lag valve rides the same cadence.
+                    if tail.due_sync(Instant::now()) {
+                        ctx.tx.sync().await?;
+                        tail.note_sync(Instant::now());
+                        // The lag valve's outcome is the pacer's congestion
+                        // signal: waiting means the client is falling behind,
+                        // so the flush spacing grows; clear checks shrink it
+                        // back. If the session is already tearing down
+                        // (client gone), wait_lag errors — treat that as
+                        // congested; the loop's cancelled branch ends the
+                        // session on the next iteration either way.
+                        let waited = tokio::select! {
+                            r = ctx.tx.wait_lag(SYNC_INFLIGHT_LIMIT) => r.unwrap_or(true),
+                            _ = tokio::time::sleep(LAG_GIVE_UP) => {
+                                tracing::warn!(
+                                    "client did not acknowledge frames for {LAG_GIVE_UP:?}; continuing"
+                                );
+                                true
+                            }
+                        };
+                        pacer.note_lag_check(waited);
+                    } else {
+                        // This flush stays in flight without a committed
+                        // boundary. Arm the tail deadline (the next cadence
+                        // slot) so a remote that goes silent cannot leave the
+                        // frame uncommitted until the heartbeat; later flushes
+                        // in the same window do not push it back.
+                        tail.note_unsynced_flush(Instant::now());
                     }
                 }
                 dirty = false;
@@ -477,7 +531,8 @@ async fn reactivate(
 async fn handle_outputs(
     outputs: Vec<ActiveStageOutput>,
     framed: &mut Framed,
-    pending: &mut Vec<ironrdp_pdu::geometry::InclusiveRectangle>,
+    mut pending: Option<&mut Vec<ironrdp_pdu::geometry::InclusiveRectangle>>,
+    dirty: &mut bool,
 ) -> Result<Flow, SessionError> {
     for output in outputs {
         match output {
@@ -489,7 +544,13 @@ async fn handle_outputs(
                     )
                 })?;
             }
-            ActiveStageOutput::GraphicsUpdate(rect) => pending.push(rect),
+            ActiveStageOutput::GraphicsUpdate(rect) => {
+                *dirty = true;
+                // Only the classic path needs rectangles; media samples the full desktop.
+                if let Some(pending) = &mut pending {
+                    pending.push(rect);
+                }
+            }
             ActiveStageOutput::Terminate(reason) => {
                 tracing::info!("RDP server ended the session: {reason}");
                 return Ok(Flow::Terminate);
@@ -615,6 +676,25 @@ fn operations_for(event: InputEvent, buttons: &mut u32, shift_down: bool) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn media_frame_is_due_only_when_dirty_and_paced() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let due = |dirty, last| {
+            std::pin::pin!(video_due(dirty, last))
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        };
+        assert!(due(true, None));
+        let last = Instant::now();
+        tokio::time::advance(VIDEO_INTERVAL - Duration::from_millis(1)).await;
+        assert!(!due(true, Some(last)));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(due(true, Some(last)));
+        assert!(!due(false, Some(last)));
+    }
 
     /// Source pixel (x, y) is `[x, y, 0x30, 0xff]`: the red channel encodes the
     /// source column, so any horizontal shift of a copied row is visible.

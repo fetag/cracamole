@@ -1,6 +1,9 @@
 //! Software H.264 encoder backed by openh264 (BSD-2-Clause, statically
 //! linked from the bundled Cisco sources).
 
+use std::future::Future;
+use std::pin::Pin;
+
 use openh264::encoder::{
     BitRate, Encoder, EncoderConfig, FrameRate, FrameType, IntraFramePeriod, Profile,
     RateControlMode, SpsPpsStrategy, UsageType,
@@ -86,8 +89,15 @@ impl OpenH264Encoder {
     }
 }
 
-impl VideoEncoder for OpenH264Encoder {
-    fn encode(&mut self, rgba: &[u8], force_keyframe: bool) -> Result<EncodedFrame, MediaError> {
+impl OpenH264Encoder {
+    /// Encodes one RGBA frame (row-major, `width * height * 4` bytes) into
+    /// an H.264 Annex-B access unit. The synchronous entry point; the
+    /// trait's [`VideoEncoder::encode_async`] wraps it for the pipeline.
+    pub fn encode(
+        &mut self,
+        rgba: &[u8],
+        force_keyframe: bool,
+    ) -> Result<EncodedFrame, MediaError> {
         let expected = self.width as usize * self.height as usize * 4;
         if rgba.len() != expected {
             return Err(MediaError::BufferLengthMismatch {
@@ -109,6 +119,16 @@ impl VideoEncoder for OpenH264Encoder {
             data: stream.to_vec(),
             keyframe: stream.frame_type() == FrameType::IDR,
         })
+    }
+}
+
+impl VideoEncoder for OpenH264Encoder {
+    fn encode_async<'a>(
+        &'a mut self,
+        rgba: &'a [u8],
+        force_keyframe: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<EncodedFrame, MediaError>> + Send + 'a>> {
+        Box::pin(async move { self.encode(rgba, force_keyframe) })
     }
 
     fn dimensions(&self) -> (u32, u32) {

@@ -4,6 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Test-only seam (`video_factory_test`): swaps the video encoder factory
+# the session wires into its H.264 pipeline, so integration tests can
+# drive the media path with a deliberately delayed encoder (the
+# cancellation regression). Never enabled in production builds.
+test-util = []
+
 [dependencies]
 bytes = "1"
 guac-session = { path = "../guac-session" }

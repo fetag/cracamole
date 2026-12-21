@@ -335,7 +335,7 @@ impl RtcSession {
     }
 
     /// Sends one H.264 Annex-B access unit (a complete encoded frame, e.g.
-    /// from `proto_media::VideoEncoder::encode`).
+    /// from `proto_media::VideoEncoder::encode_async`).
     ///
     /// webrtc-rs packetizes it per RFC 6184 (single-NALU / FU-A fragmentation
     /// is handled by the track's built-in H.264 payloader); callers pass the

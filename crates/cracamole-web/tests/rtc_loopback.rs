@@ -23,7 +23,7 @@ use cracamole_web::media::{spawn_media_pump, MediaRegistry, MEDIA_CHANNEL_CAPACI
 use cracamole_web::rtc::RtcSession;
 use openh264::decoder::{DecodedYUV, Decoder};
 use openh264::formats::{RgbaSliceU8, YUVBuffer, YUVSource as _};
-use proto_media::{OpenH264Encoder, VideoEncoder};
+use proto_media::OpenH264Encoder;
 use rtc::peer_connection::configuration::media_engine::{MediaEngine, MIME_TYPE_H264};
 use rtc::rtp::codec::h264::H264Packet;
 use rtc::rtp::packetizer::Depacketizer;

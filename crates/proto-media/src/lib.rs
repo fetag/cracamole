@@ -1,4 +1,4 @@
-//! Software video encoding for the cracamole pipeline (Phase 3 Stage 0a).
+//! H.264 video encoding for the cracamole pipeline.
 //!
 //! This crate isolates the H.264 encoding concern so later stages can swap
 //! implementations without touching the protocols:
@@ -10,19 +10,34 @@
 //!   H.264 Annex-B bitstream, which is what browsers and WebRTC expect.
 //! - [`EncodedFrame::keyframe`] marks IDR frames so transports can request
 //!   recovery (PLI/FIR) and reconnecting peers can resynchronize.
-//! - [`VideoPipeline`] is the delivery state the protocol plugins (proto-rdp,
-//!   proto-vnc) share: an encoder plus an even-dimensioned RGBA scratch,
-//!   rebuilt whenever the desktop geometry changes.
+//! - [`VideoPipeline`] selects an encoder for a fixed geometry and borrows
+//!   full-size frames directly; it uses scratch space only for padding.
 //!
-//! The encoder is intentionally narrow for this stage: fixed resolution
-//! (resize handling belongs to Stage 2), no WebRTC session logic — the media
-//! channel lives in guac-session and the web layer.
+//! WebRTC session logic lives in guac-session and the web layer.
+
+use std::future::Future;
+use std::pin::Pin;
 
 mod encoder;
 mod pipeline;
 
+#[cfg(target_os = "linux")]
+mod hw;
+
+#[cfg(target_os = "linux")]
+pub use hw::preferred_video_encoder;
+
 pub use encoder::OpenH264Encoder;
 pub use pipeline::VideoPipeline;
+
+/// Hardware (VA-API) encoder selection for the production RDP/VNC media
+/// paths. Linux-only: elsewhere the factory always returns `None` and the
+/// pipeline uses the built-in software encoder, so no platform claims
+/// hardware support it does not have.
+#[cfg(not(target_os = "linux"))]
+pub fn preferred_video_encoder(_width: u32, _height: u32) -> Option<Box<dyn VideoEncoder>> {
+    None
+}
 
 /// One encoded H.264 frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,9 +63,24 @@ pub enum MediaError {
     #[error("frame buffer is {got} bytes, expected {expected} (width * height * 4)")]
     BufferLengthMismatch { got: usize, expected: usize },
 
-    /// The underlying openh264 encoder failed.
+    /// The frame dimensions do not fit in the pipeline's encoder geometry.
+    #[error("frame dimensions {0}x{1} are empty or exceed the encoder geometry")]
+    InvalidFrameDimensions(usize, usize),
+
+    /// The underlying OpenH264 encoder failed.
     #[error("H.264 encoder error: {0}")]
     Encoder(#[from] openh264::Error),
+
+    /// An encoder is unavailable or did not produce the required output.
+    #[error("H.264 backend error: {0}")]
+    Backend(&'static str),
+}
+
+fn rgba_len(width: usize, height: usize) -> Option<usize> {
+    width
+        .checked_mul(height)?
+        .checked_mul(4)
+        .filter(|&len| len <= isize::MAX as usize)
 }
 
 /// A video encoder: RGBA in, H.264 Annex-B out, keyframes on demand.
@@ -60,13 +90,24 @@ pub enum MediaError {
 /// resize/reconfigure); callers must pass buffers of exactly
 /// `width * height * 4` bytes.
 pub trait VideoEncoder: Send {
-    /// Encode one RGBA frame (row-major, `width * height * 4` bytes) into an
-    /// H.264 Annex-B bitstream.
+    /// Encode one RGBA frame (row-major, `width * height * 4` bytes) into
+    /// an H.264 Annex-B bitstream.
     ///
     /// `force_keyframe` requests an IDR frame (used later for PLI/FIR and
-    /// reconnects). Implementations must not panic on a wrong-length buffer;
-    /// they return [`MediaError::BufferLengthMismatch`] instead.
-    fn encode(&mut self, rgba: &[u8], force_keyframe: bool) -> Result<EncodedFrame, MediaError>;
+    /// reconnects). Implementations must not panic on a wrong-length
+    /// buffer; they return [`MediaError::BufferLengthMismatch`] instead.
+    ///
+    /// The manual `Pin<Box<dyn Future>>` desugaring keeps the trait
+    /// object-safe: the pipeline holds `Box<dyn VideoEncoder>` and awaits
+    /// each frame. The software encoder wraps its synchronous encode in a
+    /// ready future; the hardware encoder (Linux) dispatches the frame to
+    /// an isolated worker thread and awaits the response under a bounded
+    /// timeout, so a hung driver call can never block a session task.
+    fn encode_async<'a>(
+        &'a mut self,
+        rgba: &'a [u8],
+        force_keyframe: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<EncodedFrame, MediaError>> + Send + 'a>>;
 
     /// The encoder's fixed resolution as `(width, height)`.
     fn dimensions(&self) -> (u32, u32);

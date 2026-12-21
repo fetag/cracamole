@@ -14,8 +14,8 @@
 //! Phase 3 (D-15): when the client negotiated the `webrtc` capability AND the session carries a
 //! media channel, the decoded framebuffer goes out as H.264 over that channel instead of Guacamole
 //! image instructions — the same delivery state (proto_media::VideoPipeline) and gate as proto-rdp.
-//! The pull-based throttling is unchanged: the next update request is only sent after the frame
-//! was delivered, so a fast VNC server still cannot outrun the receiver.
+//! Media paces the next pull after delivery, letting the RFB server coalesce changes before it
+//! sends the next update. No timer races the RFB read, and no encoded access unit is dropped.
 
 use crate::decode::{Decoder, Message};
 use crate::handshake::{handshake, ServerInit};
@@ -40,6 +40,8 @@ use tokio::time::Instant;
 /// Idle heartbeat: keep the tunnel alive (and prove liveness to the client)
 /// even while the desktop is static.
 const HEARTBEAT: Duration = Duration::from_secs(5);
+/// Full-desktop H.264 encodes are capped at about 30 fps, independently of Guacamole ACKs.
+const VIDEO_INTERVAL: Duration = Duration::from_millis(34);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn pack(size: (u32, u32)) -> u64 {
@@ -244,9 +246,20 @@ async fn server_loop<R: AsyncRead + Unpin>(
                     }
                     let (w, h) = screen.size();
                     if video.is_none() {
-                        video = Some(VideoPipeline::new(w, h).map_err(|e| {
-                            video_error(format!("H.264 encoder setup failed: {e}"))
-                        })?);
+                        // The hardware factory is lazy and non-blocking:
+                        // it hands back an isolated-worker proxy (probe,
+                        // encoder construction and every FFI call run off
+                        // the session task under bounded timeouts; the
+                        // probe is cached per process). Every failure falls
+                        // back to the built-in software encoder.
+                        video = Some(
+                            VideoPipeline::with_preferred_encoder(
+                                w,
+                                h,
+                                proto_media::preferred_video_encoder,
+                            )
+                            .map_err(|e| video_error(format!("H.264 encoder setup failed: {e}")))?,
+                        );
                     }
                     // The framebuffer is the full desktop (w*h*4 RGBA bytes);
                     // VideoPipeline pads an odd geometry with black.
@@ -254,11 +267,9 @@ async fn server_loop<R: AsyncRead + Unpin>(
                         .as_mut()
                         .expect("pipeline initialized above")
                         .encode_frame(screen.display.framebuffer(), w as usize, h as usize)
+                        .await
                         .map_err(|e| video_error(format!("H.264 encoding failed: {e}")))?;
-                    // A closed media channel (front end gone) ends the session
-                    // as SessionError::Closed. Pull throttling stays intact:
-                    // the update request below is only sent after the frame
-                    // was delivered, so the server never outruns the receiver.
+                    // Await every encoded access unit in order; later P-frames may depend on it.
                     tx.send_media(Bytes::from(frame.data)).await?;
                 } else {
                     if let Some(t) = last_flush {
@@ -308,6 +319,11 @@ async fn server_loop<R: AsyncRead + Unpin>(
                 }
                 let (w, h) = screen.size();
                 size.store(pack((w, h)), Ordering::Relaxed);
+                if webrtc_video {
+                    // Delay the next request, not consumption of its reply: a pull-based server
+                    // can merge changes during the interval. The RFB reader stays non-cancelling.
+                    tokio::time::sleep(VIDEO_INTERVAL).await;
+                }
                 // After a resize the server has nothing queued for the new geometry: ask for all of it.
                 out.send(messages::update_request(!resized, w, h))
                     .await

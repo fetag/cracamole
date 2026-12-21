@@ -181,9 +181,24 @@ location / {
 | `CRACAMOLE_TURN_URL` | 否 | 空 | TURN 中繼 URL，逗號分隔多個（例如 `turn:turn.example.com:3478?transport=udp`、`turns:turn.example.com:5349`）；每項必須以 `turn:`／`turns:` 開頭。設定後須一併提供帳號與密碼，否則啟動失敗 |
 | `CRACAMOLE_TURN_USER` | 否 | 空 | TURN 帳號（設定 `CRACAMOLE_TURN_URL` 時必填） |
 | `CRACAMOLE_TURN_CRED` | 否 | 空 | TURN 密碼（設定 `CRACAMOLE_TURN_URL` 時必填；只進 webrtc-rs ICE 設定，不寫入日誌、URL 或 Git） |
+| `CRACAMOLE_FORCE_SOFTWARE_VIDEO` | 否 | 未設（自動） | 設為 `1`／`true`／`yes`／`on` 強制內建軟體 H.264 編碼器（openh264）；未設時 RDP／VNC 媒體路徑執行期自動嘗試 VA-API 硬體編碼器，不可用時有界回退軟體（見「硬體編碼」） |
 | `LOG_LEVEL` | 否 | `info` | `error`／`warn`／`info`／`debug`／`trace` |
 
 WebRTC 媒體路徑（RDP／VNC 的 H.264）預設啟用，但 ICE host candidate 是伺服器位址；經只轉送 TCP/HTTPS 的 reverse proxy（NPM）從網際網路連線時，瀏覽器到不了該 candidate，需要 `CRACAMOLE_TURN_*` 設定的 TURN 中繼才能穿透。TURN 帳密有值而 URL 為空時只會記警告（TURN 停用）；URL 有值而帳密不全、或 URL 缺少 `turn:`／`turns:` scheme 時啟動失敗並指出變數名稱。
+
+### 硬體編碼（VA-API，僅 Linux）
+
+RDP／VNC 的 H.264 媒體路徑（WebRTC）在執行期自動選擇編碼器。工廠是延遲且非阻塞的：只檢查幾何閘門、查詢每程序探測快取、配置一個隔離 worker thread 並回傳 proxy；驅動交握、編碼器建構、每一次 FFI 編碼與拆解（Drop）全部在該 worker 上執行，驅動狀態（fd、display、context、surfaces）從頭到尾不離開 worker，session task 永不同步等待驅動，且 RDP 媒體等待可被 session 取消中斷（不會硬等編碼預算結束）。探測在首幀觸發，**逐一驗證每個候選 DRM 節點的完整編碼能力**：分別實際載入 libva 核心（`libva.so.2`）與 DRM 後端（`libva-drm.so.2`）、開啟節點、初始化驅動、查詢能力（緩衝區大小由標準 `vaMaxNumProfiles`／`vaMaxNumEntrypoints` 配置契約決定）、建構編碼器、試編一幀，並以軟體解碼驗證（Annex-B 結構、SPS 接收端封包、尺寸、亮度極性）；第一個全數通過的節點連同其開啟模式（read-write／read-only）綁定進快取，之後的連線只重開該節點、不再列舉——「初始化成功但不能編碼」的節點（如 decode-only 裝置）會被跳過，不會掩蓋後方可編碼的節點，也不會把失敗快取成永久軟體。任何一步失敗（未安裝 libva、無 GPU、權限不足、不支援的尺寸、初始化或編碼失敗、驅動掛住）都在有界預算內回退內建 OpenH264 軟體編碼器：首幀單一啟動預算 3 秒（涵蓋探測＋建構＋首幀），後續幀每幀 2 秒；逾時或錯誤時，同一幀以軟體 IDR 重試交付，且該連線終身軟體。探測結果每程序快取一次（失敗也快取，之後的連線直接軟體、不再 spawn worker）。
+
+- **零新增強制依賴**：單一執行檔軟體預設部署不變——libva 以執行期 `dlopen` 載入，binary 不連結它；沒有 libva 的主機直接軟體編碼，行為與先前版本相同。
+- **啟用硬體編碼（選配）**：主機需 `libva.so.2`（如 `libva2`）與 `libva-drm.so.2`（如 `libva-drm2`；標準 Linux 上 `vaGetDisplayDRM` 位於後者，兩者分別載入並各自持有 handle）＋支援 H.264 slice-level 編碼的驅動（Intel：`intel-media-va-driver` 或 `i965-va-driver`；AMD：amdgpu VA-API）＋程序可開啟 `/dev/dri/renderD*`（一般需加入 `render` 群組）。Profile 僅接受 constrained-baseline／baseline（與 WebRTC 協商的 `42e01f` 一致）；只提供 Main/High 的驅動會拒絕並回退軟體，不會輸出無法協商的串流。首幀實際輸出的 SPS 亦經接收端封包驗證（profile_idc=66、level_idc≤31、constraint flags 落在 Baseline 家族內）才交付。
+- **幾何與幀率閘門**：硬體路徑上限為 H.264 level 3.1 的 MaxFS（3600 macroblocks）：≤720p（1280×720＝3600，恰好邊界）允許；1080p（8160）及以上在 spawn worker 前即拒絕、直接軟體編碼。幀率由既有 ~29.4 fps pacing（`VIDEO_INTERVAL` 34 ms）控制，3600×30＝108000 不超過 MaxMBPS。
+- **輸入表面 fourcc**：編碼器輸入表面依 `vaDeriveImage` 回報的 fourcc 驗證後才寫入：I420（三平面 Y/U/V）或 NV12（兩平面 Y＋交錯 UV，U 在前；Intel／AMD 常見內部佈局）皆正確支援；NV21（V 在前交錯）與任何不明 fourcc 一律拒絕並回退軟體，絕不誤寫成 I420 或 NV12。查詢緩衝區大小由標準 `vaMaxNumProfiles`／`vaMaxNumEntrypoints` 配置契約決定（查詢前配置，非寫入後才檢查數量）。
+- **Worker 隔離與上限**：每程序最多 4 個硬體編碼 worker thread；掛住的 worker 永久佔用其 slot，額滿時新連線立即軟體編碼——掛住的驅動既不會阻塞任何連線，也不會每 session／resize 無限開執行緒。
+- **Docker**：官方 compose 預設不映射 GPU 裝置（軟體編碼）。要啟用需：`--device /dev/dri`（或對應 render node）、映像內安裝 libva 與驅動、容器內非特權使用者具 render 裝置權限。本專案不自動變更部署入口；這屬於部署端決策。
+- **授權與安全**：cracamole binary 不連結 libva（執行期 dlopen，無連結層授權問題）；libva（MIT/X11）與各家驅動（Intel／MIT、AMD 等）為主機端元件，其授權與更新由主機管理員負責。dlopen 遵循標準動態載入器語義；GPU 裝置僅用於 H.264 編碼，無其他裝置存取。
+- **強制軟體**：`CRACAMOLE_FORCE_SOFTWARE_VIDEO=1`（或 `true`／`yes`／`on`）跳過探測直接用軟體編碼器。
+- **不宣稱**：僅 Linux VA-API；NVENC、macOS VideoToolbox、Windows 不支援（非 Linux 平台恆為軟體編碼）。Mock 驅動測試（雙 SO 符號歸屬、初始化／編碼／清理三種掛住注入的有界回退、worker 上限額滿、首幀 SPS 驗證）已於本機全數通過；無 GPU 的環境無法完成真實串流驗收，驗收指令見派工回報與本機 `docs/HW-ENCODE-DESIGN.md`。
 
 ## Windows 桌面版
 

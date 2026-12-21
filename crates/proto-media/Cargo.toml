@@ -11,8 +11,23 @@ license.workspace = true
 # dependency whose failure degrades to a C-only build, not a hard requirement.
 openh264 = "=0.9.10"
 thiserror.workspace = true
+tracing.workspace = true
+# Runtime FFI for the optional VA-API hardware encoder (Stage 1, revising
+# D-09's FFmpeg plan): libva is dlopen'ed at runtime, so the default
+# single-binary deployment gains no mandatory runtime dependency — every
+# missing-library / no-device / init / encode failure falls back to the
+# statically linked OpenH264 encoder. The 0.8.x line is already resolved
+# transitively in Cargo.lock.
+libloading = "0.8"
+# Async frame dispatch for the hardware path: the encoder proxy hands
+# each frame to an isolated bounded worker and the pipeline awaits the
+# response under a timeout (review dispatch: no unbounded synchronous
+# waits on session tasks). The workspace tokio already carries
+# time+sync+rt for every consumer, so nothing new enters the graph.
+tokio.workspace = true
 
-[features]
-# Placeholder for the Stage 1 hardware encoder (see docs/DECISIONS.md D-09).
-# Not implemented in Stage 0a.
-hw-encode = []
+# The Stage 0a `hw-encode` placeholder feature is removed: the hardware path
+# is now always compiled (Linux) and gated at runtime by capability probing,
+# a forced-software environment switch, and per-failure fallback, so a
+# build-time feature gate would only disconnect the production RDP/VNC paths
+# from runtime auto-selection.
