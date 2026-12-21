@@ -7,9 +7,13 @@ on:
     - cron: '0 19 * * 0'
 permissions:
   contents: read
+env:
+  # 註記以行首的 error／Crate 篩選，彩色控制碼會讓比對失敗。
+  CARGO_TERM_COLOR: never
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -25,7 +29,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: python -m unittest discover -s tests/oracle -v
-      - run: cargo test --workspace -- --ignored
+      # 只跑壓力測試；其他 ignored 測試需要外部 VNC／RDP／Web 服務。
+      - run: cargo test --workspace --test stress -- --ignored
         env:
           STRESS_ITERS: '20000'
   desktop-gpui:
@@ -73,15 +78,15 @@ jobs:
       - run: docker build -f docker/cracamole.Dockerfile -t cracamole:ci .
       - name: Smoke test
         run: |
-          docker run -d --name g --memory 1g --pids-limit 64 --read-only --cap-drop ALL --security-opt no-new-privileges -e LOG_LEVEL=debug cracamole:ci
+          docker run -d --name smoke --memory 1g --pids-limit 64 --read-only --cap-drop ALL --security-opt no-new-privileges -e LOG_LEVEL=debug cracamole:ci
           for i in $(seq 1 60); do
-            if docker exec g nc -z 127.0.0.1 4822; then break; fi
+            if docker exec smoke nc -z 127.0.0.1 4822; then break; fi
             sleep 1
           done
-          docker logs g
-          docker exec g nc -z 127.0.0.1 4822
-          docker stop -t 10 g
-          test "$(docker inspect g --format '{{.State.ExitCode}}')" = "0"
+          docker logs smoke
+          docker exec smoke nc -z 127.0.0.1 4822
+          docker stop -t 10 smoke
+          test "$(docker inspect smoke --format '{{.State.ExitCode}}')" = "0"
       - name: Validate container isolation and graceful shutdown with active sessions
         run: python scripts/validate_container.py
       - name: Compare live C/Rust args (including C self-comparison)
@@ -127,7 +132,7 @@ jobs:
         run: |
           docker compose -p cracamole-e2e -f docker/compose.e2e.yml down -v
           docker compose -p cracamole-oracle -f docker/compose.oracle.yml down -v
-          docker rm -f g || true
+          docker rm -f smoke || true
   fuzz-nightly:
     if: github.event_name == 'schedule' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
