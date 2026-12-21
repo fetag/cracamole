@@ -14,6 +14,7 @@
 //!   keeping up — instead of an external measurement.
 
 use std::time::Duration;
+use tokio::time::Instant;
 
 /// How often a flushed frame carries a `sync` boundary while frames flow. The
 /// frames in between stay in flight, so an ordinary frame does not pay the ack
@@ -27,6 +28,72 @@ pub const SYNC_INFLIGHT_LIMIT: u64 = 3;
 /// If the client stops echoing syncs, keep painting anyway after this long
 /// (the give-up guard the per-frame loop originally had, now per sync cadence).
 pub const LAG_GIVE_UP: Duration = Duration::from_secs(10);
+
+/// Tracks the tail of flushed-but-uncommitted frames.
+///
+/// The sync cadence only carries a `sync` every [`SYNC_INTERVAL`] *while frames
+/// keep flowing*: a flush whose cadence slot is not yet due stays in flight
+/// without a committed boundary. When the remote then goes silent, no further
+/// flush — and with it no further cadence sync — will ever come, so the tail
+/// frame would sit uncommitted until the idle heartbeat (5 s).
+///
+/// The display loops pair [`Self::due_sync`] (the per-flush cadence decision)
+/// with [`Self::note_unsynced_flush`], which arms a deadline at the next
+/// cadence slot. The deadline is armed once per window — later flushes inside
+/// the same window do not push it back — and the loops select on
+/// [`Self::deadline`], sending a `sync` of their own when it fires and
+/// recording it with [`Self::note_sync`]. Nothing is pending afterwards, so
+/// the tail branch stays dormant instead of spinning syncs.
+#[derive(Debug, Clone, Default)]
+pub struct SyncTail {
+    last_sync: Option<Instant>,
+    deadline: Option<Instant>,
+}
+
+impl SyncTail {
+    /// A tail tracker with no sync sent yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether a flush at `now` should carry a `sync`: the cadence slot is due,
+    /// or no sync has been sent yet.
+    pub fn due_sync(&self, now: Instant) -> bool {
+        self.last_sync
+            .is_none_or(|t| now.duration_since(t) >= SYNC_INTERVAL)
+    }
+
+    /// Record a `sync` sent at `now` (cadence or tail): everything in flight is
+    /// committed, the tail is clear and the cadence clock restarts here.
+    pub fn note_sync(&mut self, now: Instant) {
+        self.last_sync = Some(now);
+        self.deadline = None;
+    }
+
+    /// Record a flush at `now` that did not carry a `sync`: the frame stays
+    /// uncommitted until the next cadence slot. The deadline is armed once per
+    /// window — later flushes inside the same window (and a deferred retry
+    /// deadline) do not push it back or overwrite it.
+    pub fn note_unsynced_flush(&mut self, now: Instant) {
+        if self.deadline.is_none() {
+            self.deadline = Some(self.last_sync.map_or(now, |t| t + SYNC_INTERVAL));
+        }
+    }
+
+    /// The instant a `sync` must be sent to commit pending frames, or `None`
+    /// when nothing is pending.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Defer the tail when the client sits at the inflight limit: retry at the
+    /// cadence rate instead of spinning, so the bounded ACK backpressure still
+    /// owns the stall while no extra sync leaks past the cap. The tail commits
+    /// as soon as the client acknowledges again.
+    pub fn defer_tail(&mut self, now: Instant) {
+        self.deadline = Some(now + SYNC_INTERVAL);
+    }
+}
 
 /// Adaptive minimum spacing between two flushes, shared by all protocol plugins.
 ///
@@ -199,5 +266,72 @@ mod tests {
             p.note_lag_check(false);
         }
         assert_eq!(ms(p.interval()), 8, "must settle at the floor");
+    }
+
+    #[test]
+    fn due_sync_follows_the_cadence() {
+        let t0 = Instant::now();
+        let mut tail = SyncTail::new();
+        // Before the first sync every flush carries one.
+        assert!(tail.due_sync(t0));
+        tail.note_sync(t0);
+        assert!(!tail.due_sync(t0 + Duration::from_millis(99)));
+        assert!(tail.due_sync(t0 + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn tail_deadline_is_the_next_cadence_slot_and_is_not_reset_by_later_flushes() {
+        let t0 = Instant::now();
+        let mut tail = SyncTail::new();
+        tail.note_sync(t0);
+        // A flush 30 ms into the window stays in flight: the deadline is the
+        // next cadence slot (t0 + 100 ms), and a second flush 30 ms later does
+        // not push it back.
+        tail.note_unsynced_flush(t0 + Duration::from_millis(30));
+        assert_eq!(tail.deadline(), Some(t0 + Duration::from_millis(100)));
+        tail.note_unsynced_flush(t0 + Duration::from_millis(60));
+        assert_eq!(tail.deadline(), Some(t0 + Duration::from_millis(100)));
+        // The deadline is always in the future when armed.
+        assert!(tail
+            .deadline()
+            .is_some_and(|d| d > t0 + Duration::from_millis(60)));
+    }
+
+    #[test]
+    fn a_cadence_sync_clears_the_tail() {
+        let t0 = Instant::now();
+        let mut tail = SyncTail::new();
+        tail.note_sync(t0);
+        tail.note_unsynced_flush(t0 + Duration::from_millis(50));
+        assert!(tail.deadline().is_some());
+        tail.note_sync(t0 + Duration::from_millis(100));
+        assert_eq!(
+            tail.deadline(),
+            None,
+            "nothing pending: the tail branch must stay dormant"
+        );
+        assert!(
+            !tail.due_sync(t0 + Duration::from_millis(199)),
+            "the cadence clock restarted at the sync: 99 ms is not due yet"
+        );
+        assert!(tail.due_sync(t0 + Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn a_deferred_tail_retries_at_the_cadence_rate() {
+        let t0 = Instant::now();
+        let mut tail = SyncTail::new();
+        tail.note_sync(t0);
+        tail.note_unsynced_flush(t0 + Duration::from_millis(50));
+        // The client sits at the inflight limit: the tail defers to the next
+        // cadence slot instead of spinning or leaking a sync past the cap.
+        tail.defer_tail(t0 + Duration::from_millis(100));
+        assert_eq!(tail.deadline(), Some(t0 + Duration::from_millis(200)));
+        // A further unsynced flush inside the window does not push it back.
+        tail.note_unsynced_flush(t0 + Duration::from_millis(150));
+        assert_eq!(tail.deadline(), Some(t0 + Duration::from_millis(200)));
+        // Once the client acknowledges, the next deadline fires and commits.
+        tail.note_sync(t0 + Duration::from_millis(200));
+        assert_eq!(tail.deadline(), None);
     }
 }

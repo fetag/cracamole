@@ -1148,3 +1148,254 @@ async fn vnc_p_01_sync_rides_a_cadence_not_every_frame() {
     );
     server.await.unwrap();
 }
+
+/// The tail of a burst must not wait for the 5 s heartbeat: two updates inside
+/// one cadence window leave the second frame in flight without a sync; when the
+/// server then goes silent, the tail deadline (the next cadence slot) fires a
+/// sync of its own — after the painted frames, exactly once, and nothing spins
+/// after the commit.
+#[tokio::test(start_paused = true)]
+async fn vnc_p_02_tail_frame_is_synced_before_the_heartbeat_when_the_server_goes_silent() {
+    let (port, server) = mock(|mut s| async move {
+        open_none(&mut s, 8, 4).await;
+        read_setup(&mut s).await;
+        // Two full updates 30 ms apart: the first flush rides the initial
+        // sync, the second stays in flight without one (the tail is armed).
+        for i in 0..2 {
+            if i > 0 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            s.write_all(&update(&[rect(0, 0, 8, 4, 0, &px32(RED).repeat(32))]))
+                .await
+                .unwrap();
+        }
+        // The pull-based loop keeps asking for the next update; the server now
+        // goes silent and the session must commit the tail on its own.
+        for _ in 0..2 {
+            let request = read_client_message(&mut s).await;
+            assert_eq!(request, [3, 1, 0, 0, 0, 0, 0, 8, 0, 4]);
+        }
+        // Hold the connection open past the tail deadline, then hang up.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    })
+    .await;
+    let mut rig = connect(port, &[]).await;
+    let start = tokio::time::Instant::now();
+    let mut ends = 0;
+    let mut syncs = 0;
+    let mut last_end: Option<tokio::time::Instant> = None;
+    let mut syncs_after_last_end = 0;
+    let mut last_sync: Option<tokio::time::Instant> = None;
+    let deadline = start + Duration::from_millis(2000);
+    while tokio::time::Instant::now() < deadline {
+        for i in rig.pump(50).await {
+            match i.opcode.as_str() {
+                "end" => {
+                    ends += 1;
+                    last_end = Some(tokio::time::Instant::now());
+                    // Only syncs arriving after the LATEST painted frame count.
+                    syncs_after_last_end = 0;
+                }
+                "sync" => {
+                    syncs += 1;
+                    let now = tokio::time::Instant::now();
+                    last_sync = Some(now);
+                    if last_end.is_some_and(|e| now >= e) {
+                        syncs_after_last_end += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if ends == 2 && syncs_after_last_end >= 1 {
+            break;
+        }
+    }
+    assert_eq!(ends, 2, "both updates must be painted");
+    assert_eq!(
+        syncs, 2,
+        "the initial cadence sync plus exactly one tail sync"
+    );
+    assert!(
+        syncs_after_last_end >= 1,
+        "the tail sync must commit the last painted frame, not wait for the heartbeat"
+    );
+    let last_sync = last_sync.expect("a sync arrived");
+    assert!(
+        last_sync - start < Duration::from_millis(2000),
+        "the tail sync must precede the 5 s heartbeat, got {} ms",
+        (last_sync - start).as_millis()
+    );
+    // Nothing spins after the commit: the mock hangs up at ~600 ms, so a
+    // spinning tail would keep emitting syncs until the 2 s drain ends.
+    assert!(
+        last_sync - start < Duration::from_millis(1200),
+        "nothing may spin after the tail commit: last sync at {} ms of the 2000 ms drain",
+        (last_sync - start).as_millis()
+    );
+    server.await.unwrap();
+}
+
+/// A tail `sync` fired mid-read must not discard the partially-read RFB
+/// message: the server stalls halfway through an update, the tail deadline
+/// commits the previous frame, then the rest arrives — the read future is
+/// re-polled, not restarted, so the update decodes correctly and the re-armed
+/// tail commits it without any further server data.
+// Real-time (not paused): the mid-read tail commit must not discard the
+// partially-read RFB message. Paused time is deliberately avoided here — the
+// runtime's paused-clock auto-advance does not reliably re-wake a read that is
+// suspended mid-message across a sibling `select` branch, which is a test-harness
+// artifact, not a product behaviour (the same scenario resumes correctly under
+// real time). The structural guarantee (the RFB read is a plain `await` that no
+// select wraps) is what makes discarding impossible; this test confirms the read
+// future is resumed, not restarted, so the update decodes correctly.
+#[tokio::test]
+async fn vnc_p_03_tail_sync_mid_read_keeps_the_partial_message() {
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let (port, server) = mock(|mut s| async move {
+        open_none(&mut s, 8, 4).await;
+        read_setup(&mut s).await;
+        // Update #1: full; its flush rides the initial cadence sync.
+        s.write_all(&update(&[rect(0, 0, 8, 4, 0, &px32(RED).repeat(32))]))
+            .await
+            .unwrap();
+        let request = read_client_message(&mut s).await;
+        assert_eq!(request, [3, 1, 0, 0, 0, 0, 0, 8, 0, 4]);
+        // Update #2, 30 ms later: full, inside the first cadence window — its
+        // flush stays in flight without a sync, arming the tail deadline.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        s.write_all(&update(&[rect(0, 0, 8, 4, 0, &px32(RED).repeat(32))]))
+            .await
+            .unwrap();
+        let request = read_client_message(&mut s).await;
+        assert_eq!(request, [3, 1, 0, 0, 0, 0, 0, 8, 0, 4]);
+        // Update #3: PARTIAL — the first 6 bytes only (message type, padding,
+        // rect count, and 2 of the 12 rect-header bytes), then a stall. The
+        // session's read future suspends mid-header; the tail deadline must
+        // fire without discarding those bytes.
+        let full = update(&[rect(0, 0, 8, 4, 0, &px32(GREEN).repeat(32))]);
+        assert_eq!(full.len(), 4 + 12 + 32 * 4);
+        s.write_all(&full[..6]).await.unwrap();
+        release_rx.await.unwrap();
+        s.write_all(&full[6..]).await.unwrap();
+        // The resumed read must still produce the next update request.
+        let request = read_client_message(&mut s).await;
+        assert_eq!(request, [3, 1, 0, 0, 0, 0, 0, 8, 0, 4]);
+        // Hold the connection open so the re-armed tail can commit green.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    })
+    .await;
+    let mut rig = connect(port, &[]).await;
+    // Phase 1: drain until the tail sync fires mid-read. Update #3 is only
+    // half-read at that point, so no green pixel can have arrived yet.
+    let mut syncs = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while syncs < 2 && tokio::time::Instant::now() < deadline {
+        for i in rig.pump(50).await {
+            if i.opcode == "sync" {
+                syncs += 1;
+            }
+        }
+    }
+    assert_eq!(
+        syncs, 2,
+        "the initial sync plus the mid-read tail sync must both arrive"
+    );
+    assert_eq!(
+        rig.pixel(0, 0),
+        RED,
+        "the tail fired while update #3 was still half-read: no green yet"
+    );
+    // Phase 2: release the rest of update #3. The read future is resumed (not
+    // restarted), so the update decodes correctly and the green frame reaches
+    // the client.
+    release_tx.send(()).unwrap();
+    let mut green = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !green && tokio::time::Instant::now() < deadline {
+        for _ in rig.pump(50).await {
+            if rig.pixel(0, 0) == GREEN {
+                green = true;
+            }
+        }
+    }
+    assert!(
+        green,
+        "the partially-read update must decode correctly after the mid-read tail sync"
+    );
+    // Let the mock finish (it reads update request #3, then hangs up) and the
+    // session observe the end of stream and tear down.
+    server.await.unwrap();
+}
+
+/// A due tail must survive a client that will not stop talking. With the remote
+/// silent and the last frame still uncommitted, a sustained stream of client
+/// input must not postpone the tail sync. The biased select therefore polls the
+/// tail branch right after cancellation and *before* `ctx.events`: only
+/// cancellation outranks it, so a continuously-ready input burst cannot push the
+/// commit past the 5 s heartbeat. Read-only mode makes every key event an
+/// ignored `continue` — the harshest input pressure that still leaves the
+/// framebuffer untouched.
+///
+/// Harness note: this is the repo's deterministic paused-time style. It pins the
+/// observable behaviour — the queued frame is committed while input flows, well
+/// inside the heartbeat. The scheduling starvation the ordering defends against
+/// (a concurrent reader keeping the events branch permanently ready) only
+/// manifests with real thread contention; the fix is the branch ordering itself,
+/// and this test confirms the tail still commits under input pressure.
+#[tokio::test(start_paused = true)]
+async fn vnc_p_04_due_tail_sync_is_not_starved_by_a_sustained_client_input_burst() {
+    let (port, server) = mock(|mut s| async move {
+        open_none(&mut s, 8, 4).await;
+        read_setup(&mut s).await;
+        // Two full updates 30 ms apart: the first flush rides the initial
+        // cadence sync, the second stays in flight and arms the tail.
+        for i in 0..2 {
+            if i > 0 {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            s.write_all(&update(&[rect(0, 0, 8, 4, 0, &px32(RED).repeat(32))]))
+                .await
+                .unwrap();
+        }
+        // The remote goes silent; hold the connection open while the client
+        // streams input, then hang up.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    })
+    .await;
+    let mut rig = connect(port, &[("read-only", "true")]).await;
+    let start = tokio::time::Instant::now();
+    let mut syncs = 0;
+    let mut last_sync: Option<tokio::time::Instant> = None;
+    let deadline = start + Duration::from_millis(1500);
+    while tokio::time::Instant::now() < deadline {
+        // Sustained client input: read-only ignores every key (a bare
+        // `continue`), yet it keeps the events branch continuously ready.
+        for _ in 0..4 {
+            rig.client
+                .send(Instruction::new("key", ["97", "1", "0"]))
+                .await
+                .unwrap();
+        }
+        for i in rig.pump(20).await {
+            if i.opcode == "sync" {
+                syncs += 1;
+                last_sync = Some(tokio::time::Instant::now());
+            }
+        }
+        if syncs >= 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        syncs, 2,
+        "the cadence sync plus exactly one tail sync despite the input burst: {syncs}"
+    );
+    let last_sync = last_sync.expect("a sync arrived");
+    assert!(
+        last_sync - start < Duration::from_millis(2000),
+        "the tail sync must precede the 5 s heartbeat despite the input, got {} ms",
+        (last_sync - start).as_millis()
+    );
+    server.await.unwrap();
+}

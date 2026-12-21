@@ -14,7 +14,7 @@ mod session;
 pub use error::SessionError;
 pub use handshake::{handshake, ClientCaps, Handshake, HANDSHAKE_TIMEOUT};
 pub use net::connect_tcp;
-pub use pacing::{FramePacer, LAG_GIVE_UP, SYNC_INFLIGHT_LIMIT, SYNC_INTERVAL};
+pub use pacing::{FramePacer, SyncTail, LAG_GIVE_UP, SYNC_INFLIGHT_LIMIT, SYNC_INTERVAL};
 pub use params::Params;
 pub use plugin::{BoxFuture, IdentityKind, ProtocolInfo, ProtocolPlugin};
 pub use reader::{InstructionReader, SessionInput};

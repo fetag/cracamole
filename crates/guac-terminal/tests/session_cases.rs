@@ -49,6 +49,26 @@ async fn start(
     filter: Option<Box<dyn RemoteFilter>>,
     start_immediately: bool,
 ) -> Rig {
+    start_with(values, filter, start_immediately, false).await
+}
+
+/// Like [`start`], but the simulated client opts into the binary frame channel
+/// before the handshake: painted frames arrive as binary frames while `sync`
+/// stays a text instruction.
+async fn start_binary(
+    values: &[(&str, &str)],
+    filter: Option<Box<dyn RemoteFilter>>,
+    start_immediately: bool,
+) -> Rig {
+    start_with(values, filter, start_immediately, true).await
+}
+
+async fn start_with(
+    values: &[(&str, &str)],
+    filter: Option<Box<dyn RemoteFilter>>,
+    start_immediately: bool,
+    binary: bool,
+) -> Rig {
     let (remote_tx, from_remote) = mpsc::channel(64);
     let (to_remote, cmd_rx) = mpsc::channel(64);
     let plugin: Arc<dyn ProtocolPlugin> = Arc::new(TermPlugin {
@@ -75,6 +95,7 @@ async fn start(
         run_session(reader, w, hs, plugin, SessionConfig::default(), None).await
     });
     let mut client = SimClient::new(c);
+    client.binary = binary;
     client.handshake("termtest", values, 640, 384).await;
     Rig {
         client,
@@ -541,11 +562,14 @@ async fn ts_16_idle_session_sends_sync_without_repainting() {
 
 /// A flush only carries a `sync` when the previous one is at least
 /// `SYNC_INTERVAL` (100 ms) old. Six bursts 30 ms apart in simulated time
-/// paint six frames, but the cadence admits a single sync (at the 120 ms
-/// flush), where the old per-frame loop sent six. The SimClient handshake
-/// announces `image/jpeg`, so this also pins that terminal text stays
-/// lossless PNG even when the client would accept JPEG. Paused time makes
-/// the schedule exact instead of jitter-dependent.
+/// paint six frames, but the cadence admits a single cadence sync (the flush
+/// ~100 ms in), where the old per-frame loop sent six; the second sync is the
+/// tail commit: the last burst stays in flight without a sync, and when the
+/// remote goes silent the tail deadline commits it ~100 ms later instead of
+/// waiting for the 5 s heartbeat (ts_18 pins that directly). The SimClient
+/// handshake announces `image/jpeg`, so this also pins that terminal text stays
+/// lossless PNG even when the client would accept JPEG. Paused time makes the
+/// schedule exact instead of jitter-dependent.
 #[tokio::test(start_paused = true)]
 async fn ts_17_sync_rides_a_cadence_not_every_frame() {
     let mut r = start(&[], None, true).await;
@@ -585,7 +609,237 @@ async fn ts_17_sync_rides_a_cadence_not_every_frame() {
         "six bursts must paint more frames than they sync: {imgs} imgs"
     );
     assert_eq!(
-        syncs, 1,
-        "six painted frames 30 ms apart share the 100 ms cadence: one sync (at the 120 ms flush), not six"
+        syncs, 2,
+        "six painted frames 30 ms apart share the 100 ms cadence: one cadence sync plus the tail commit of the last frame, not six"
     );
+}
+
+/// The tail of a burst must not wait for the 5 s heartbeat: two outputs inside
+/// one cadence window leave the later frame in flight without a sync; when the
+/// remote then goes silent, the tail deadline (the next cadence slot) fires a
+/// sync of its own — after the last painted frame, well before the heartbeat,
+/// and exactly once (nothing spins after the commit).
+#[tokio::test(start_paused = true)]
+async fn ts_18_tail_frame_is_synced_before_the_heartbeat_when_the_remote_goes_silent() {
+    let mut r = start(&[], None, true).await;
+    // Consume the initial blank frame; its sync starts the cadence clock.
+    r.frame().await;
+    let start = tokio::time::Instant::now();
+    // Two bursts 30 ms apart, both inside the first cadence window: neither
+    // flush carries a cadence sync, so both stay in flight.
+    r.remote_tx.send(b"first".to_vec()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    r.remote_tx.send(b"second".to_vec()).await.unwrap();
+    // The remote goes silent: nothing further flushes or syncs on its own.
+    // Drain 1.5 s — the tail sync must arrive, exactly once, after the painted
+    // frames and far inside the 5 s heartbeat.
+    let mut imgs = 0;
+    let mut last_img: Option<tokio::time::Instant> = None;
+    let mut syncs = 0;
+    let mut sync_at: Option<tokio::time::Instant> = None;
+    let deadline = start + Duration::from_millis(1500);
+    while tokio::time::Instant::now() < deadline {
+        if let Some(i) = r.client.recv_within(Duration::from_millis(50)).await {
+            match i.opcode.as_str() {
+                "img" => {
+                    imgs += 1;
+                    last_img = Some(tokio::time::Instant::now());
+                }
+                "sync" => {
+                    syncs += 1;
+                    sync_at.get_or_insert(tokio::time::Instant::now());
+                    r.client
+                        .send(Instruction::new("sync", [i.args[0].clone()]))
+                        .await
+                        .unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(imgs >= 2, "both bursts must be painted: {imgs} img");
+    assert_eq!(
+        syncs, 1,
+        "exactly one tail sync: the cadence admits none inside the window and nothing spins after the commit"
+    );
+    let sync_at = sync_at.expect("tail sync");
+    assert!(
+        last_img.is_some_and(|t| sync_at >= t),
+        "the tail sync must commit the last painted frame"
+    );
+    assert!(
+        sync_at - start < Duration::from_millis(2000),
+        "the tail sync must precede the 5 s heartbeat, got {} ms",
+        (sync_at - start).as_millis()
+    );
+}
+
+/// The same tail guarantee on the binary transport: painted frames arrive as
+/// binary frames and the tail commit is still a text `sync` that lands after
+/// the last frame and before the heartbeat. Stream order (frames before the
+/// sync) is guaranteed by the single FIFO writer task — the flush is awaited
+/// before the tail sync is queued. The split wire writes of the binary path
+/// shift the simulated schedule a little, so this test pins the regression
+/// properties robustly instead of an exact sync count (ts_18 pins the exact
+/// cadence + tail ordering on the text transport): a sync commits the last
+/// painted frame well inside the heartbeat, and nothing spins after it.
+#[tokio::test(start_paused = true)]
+async fn ts_19_tail_frame_is_synced_on_the_binary_transport_too() {
+    let mut r = start_binary(&[], None, true).await;
+    // Consume the initial frame. Binary bands arrive as separate wire writes,
+    // so wait for the initial sync directly (the idle-gap `frame()` helper can
+    // break between them), echo it, then clear the initial bands so the final
+    // count only sees the bursts.
+    let mut saw_sync = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !saw_sync && tokio::time::Instant::now() < deadline {
+        if let Some(i) = r.client.recv_within(Duration::from_millis(100)).await {
+            if i.opcode == "sync" {
+                r.client
+                    .send(Instruction::new("sync", [i.args[0].clone()]))
+                    .await
+                    .unwrap();
+                saw_sync = true;
+            }
+        }
+    }
+    assert!(saw_sync, "the initial frame never synced");
+    r.client.drain_frames();
+    let start = tokio::time::Instant::now();
+    r.remote_tx.send(b"first".to_vec()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    r.remote_tx.send(b"second".to_vec()).await.unwrap();
+    // Remote silence; drain 1.5 s as in ts_18.
+    let mut frames = 0;
+    let mut syncs = 0;
+    let mut last_sync: Option<tokio::time::Instant> = None;
+    let mut last_frame: Option<tokio::time::Instant> = None;
+    let mut syncs_after_last_frame = 0;
+    let deadline = start + Duration::from_millis(1500);
+    while tokio::time::Instant::now() < deadline {
+        if let Some(i) = r.client.recv_within(Duration::from_millis(50)).await {
+            if i.opcode == "sync" {
+                syncs += 1;
+                let now = tokio::time::Instant::now();
+                last_sync = Some(now);
+                if last_frame.is_some_and(|f| now >= f) {
+                    syncs_after_last_frame += 1;
+                }
+                r.client
+                    .send(Instruction::new("sync", [i.args[0].clone()]))
+                    .await
+                    .unwrap();
+            }
+        }
+        // Binary frames accumulate in the client; timestamp their arrival.
+        let got = r.client.drain_frames();
+        if !got.is_empty() {
+            frames += got.len();
+            last_frame = Some(tokio::time::Instant::now());
+        }
+    }
+    assert!(
+        frames >= 2,
+        "both bursts must paint binary frames: {frames}"
+    );
+    assert!(
+        syncs >= 1,
+        "the silent remote left the tail frame uncommitted"
+    );
+    let last_sync = last_sync.expect("a sync arrived");
+    assert!(
+        syncs_after_last_frame >= 1,
+        "a sync must commit the last painted frame"
+    );
+    assert!(
+        last_sync - start < Duration::from_millis(2000),
+        "the tail sync must precede the 5 s heartbeat, got {} ms",
+        (last_sync - start).as_millis()
+    );
+    assert!(
+        last_sync - start < Duration::from_millis(1100),
+        "nothing may spin after the tail commit: last sync at {} ms of the 1500 ms drain",
+        (last_sync - start).as_millis()
+    );
+}
+
+/// The tail's inflight-cap gate, on the production path: once the client has
+/// [`SYNC_INFLIGHT_LIMIT`] unanswered syncs, a tail deadline that comes due must
+/// not leak an out-of-cadence sync — it defers to the next cadence slot. When
+/// the client finally acks and drops below the cap, the deferred tail commits.
+/// The retry spacing is the cadence ([`SYNC_INTERVAL`]), i.e. a best-effort
+/// ~100 ms slot, NOT a guarantee; with no ack at all the 5 s heartbeat remains
+/// the fallback that eventually commits the tail. Acks are driven by hand here
+/// (the syncs are received but deliberately not echoed) so the inflight window
+/// can be filled and cleared deterministically.
+#[tokio::test(start_paused = true)]
+async fn ts_20_tail_defers_at_the_inflight_cap_and_recovers_after_an_ack() {
+    let mut r = start(&[], None, true).await;
+    // Phase 1 — fill the inflight window without ever acking: every sync the
+    // session sends is received but not echoed, so `sent - acked` climbs.
+    let cap = SYNC_INFLIGHT_LIMIT as usize;
+    let mut inflight = 0usize;
+    let mut burst = 0;
+    while inflight < cap && burst < 40 {
+        r.remote_tx.send(b"x".to_vec()).await.unwrap();
+        burst += 1;
+        // Advance a slice of simulated time, collecting (never acking) syncs.
+        let slice = tokio::time::Instant::now() + Duration::from_millis(55);
+        while tokio::time::Instant::now() < slice && inflight < cap {
+            match r.client.recv_within(Duration::from_millis(10)).await {
+                Some(i) if i.opcode == "sync" => inflight += 1,
+                Some(i) => r.replay.apply(&i),
+                None => {}
+            }
+        }
+    }
+    assert!(
+        inflight >= cap,
+        "the burst train never filled the inflight window: {inflight}"
+    );
+    // Phase 1b — arm the tail: a final flush inside the current cadence window
+    // does not sync; it stays in flight as the tail the cap gate must hold.
+    r.remote_tx.send(b"tail".to_vec()).await.unwrap();
+    // Phase 2 — remote goes silent; the last painted frame is the tail. While
+    // the client stays at the cap the due tail must DEFER: no sync may leak out
+    // across a full cadence-plus window.
+    let silent = tokio::time::Instant::now();
+    let mut leaked = 0;
+    while silent.elapsed() < Duration::from_millis(350) {
+        if let Some(i) = r.client.recv_within(Duration::from_millis(20)).await {
+            if i.opcode == "sync" {
+                leaked += 1;
+            }
+        }
+    }
+    assert_eq!(
+        leaked, 0,
+        "the tail must not leak a sync while the client is at the inflight cap"
+    );
+    // Phase 3 — the client acks below the cap; the deferred tail commits on its
+    // next cadence-slot retry (best-effort ~100 ms, well inside the heartbeat).
+    for _ in 0..2 {
+        r.client
+            .send(Instruction::new("sync", ["0".to_string()]))
+            .await
+            .unwrap();
+    }
+    let rec = tokio::time::Instant::now();
+    let mut recovered = false;
+    while rec.elapsed() < Duration::from_millis(600) && !recovered {
+        if let Some(i) = r.client.recv_within(Duration::from_millis(20)).await {
+            if i.opcode == "sync" {
+                recovered = true;
+            }
+        }
+    }
+    assert!(
+        recovered,
+        "the deferred tail never committed after the client acked"
+    );
+    r.client
+        .send(Instruction::new("disconnect", Vec::<String>::new()))
+        .await
+        .unwrap();
+    r.server.await.unwrap().unwrap();
 }

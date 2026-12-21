@@ -10,8 +10,8 @@ use bytes::Bytes;
 use guac_display::Display;
 use guac_protocol::Instruction;
 use guac_session::{
-    connect_tcp, FramePacer, InputEvent, SessionCtx, SessionError, Status, LAG_GIVE_UP,
-    SYNC_INFLIGHT_LIMIT, SYNC_INTERVAL,
+    connect_tcp, FramePacer, InputEvent, SessionCtx, SessionError, Status, SyncTail, LAG_GIVE_UP,
+    SYNC_INFLIGHT_LIMIT,
 };
 use ironrdp_cliprdr::pdu::{ClipboardFormat, ClipboardFormatId, FormatDataResponse};
 use ironrdp_cliprdr::{CliprdrClient, CliprdrSvcMessages};
@@ -98,7 +98,7 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
     let mut buttons: u32 = 0;
     let mut dirty = true;
     let mut last_frame: Option<Instant> = None;
-    let mut last_sync: Option<Instant> = None;
+    let mut tail = SyncTail::new();
     let mut pacer = FramePacer::new();
     let mut heartbeat = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -126,12 +126,43 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
                 None => std::future::pending().await,
             }
         };
+        // The tail deadline is a snapshot: the select branches below mutate the
+        // tracker while this future is being polled.
+        let tail_at = tail.deadline();
+        let tail_due = async {
+            match tail_at {
+                Some(t) => tokio::time::sleep_until(t).await,
+                None => std::future::pending().await,
+            }
+        };
 
         tokio::select! {
             biased;
             _ = ctx.tx.cancelled() => {
                 graceful_shutdown(&mut stage, &mut framed).await;
                 return Ok(());
+            }
+            // The tail is polled before client input on purpose: a sustained
+            // input burst keeps `ctx.events` continuously ready (RDP input also
+            // `continue`s past ignored events), and in a biased select that
+            // would otherwise starve the tail branch, so a due tail frame could
+            // wait indefinitely for the heartbeat. Only cancellation outranks it.
+            _ = tail_due => {
+                // The remote went silent with flushed-but-uncommitted frames:
+                // the cadence will not come on its own, so commit the tail now
+                // instead of waiting for the heartbeat. The sync carries no
+                // lag check — it must not queue behind an ack wait. A client
+                // already at the inflight limit is not keeping up: defer to
+                // the next cadence slot so the bounded ACK backpressure still
+                // owns that stall and no sync leaks past the cap. The WebRTC
+                // path never arms the tail (no display flush), so this branch
+                // stays dormant there.
+                if ctx.tx.unacked_at_least(SYNC_INFLIGHT_LIMIT) {
+                    tail.defer_tail(Instant::now());
+                } else {
+                    ctx.tx.sync().await?;
+                    tail.note_sync(Instant::now());
+                }
             }
             event = ctx.events.recv() => {
                 let Some(event) = event else { return Ok(()) };
@@ -267,6 +298,9 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
             }
             _ = heartbeat.tick() => {
                 ctx.tx.sync().await?;
+                // The heartbeat sync commits whatever was still in flight; the
+                // cadence and tail clocks restart here like any other sync.
+                tail.note_sync(Instant::now());
             }
             _ = frame_due => {
                 if webrtc_video {
@@ -307,9 +341,9 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
                         // Sync on a cadence instead of every frame: the frames in
                         // between stay in flight, so only the sync pays the ack round
                         // trip. The lag valve rides the same cadence.
-                        if last_sync.is_none_or(|t| t.elapsed() >= SYNC_INTERVAL) {
+                        if tail.due_sync(Instant::now()) {
                             ctx.tx.sync().await?;
-                            last_sync = Some(Instant::now());
+                            tail.note_sync(Instant::now());
                             // The lag valve's outcome is the pacer's congestion
                             // signal: waiting means the client is falling behind,
                             // so the flush spacing grows; clear checks shrink it
@@ -327,6 +361,13 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
                                 }
                             };
                             pacer.note_lag_check(waited);
+                        } else {
+                            // This flush stays in flight without a committed
+                            // boundary. Arm the tail deadline (the next cadence
+                            // slot) so a remote that goes silent cannot leave the
+                            // frame uncommitted until the heartbeat; later flushes
+                            // in the same window do not push it back.
+                            tail.note_unsynced_flush(Instant::now());
                         }
                     }
                 }

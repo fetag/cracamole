@@ -218,6 +218,17 @@ impl SessionTx {
         }
     }
 
+    /// Whether at least `limit` of the sent `sync` frames are still unanswered
+    /// by the client: a non-blocking snapshot of [`Self::wait_lag`]'s condition,
+    /// one step stricter (the tail sync gate — a client at the inflight limit is
+    /// not keeping up, so an extra out-of-cadence sync must not leak past the
+    /// bounded ACK backpressure).
+    pub fn unacked_at_least(&self, limit: u64) -> bool {
+        let sent = self.sync.sent.load(Ordering::SeqCst);
+        let acked = *self.sync.acked.borrow();
+        sent.saturating_sub(acked) >= limit
+    }
+
     pub async fn cancelled(&self) {
         self.cancel.cancelled().await
     }

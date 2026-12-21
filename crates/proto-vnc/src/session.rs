@@ -4,7 +4,12 @@
 //! previous update has been painted and flushed, which throttles a fast server to what the client
 //! can display. A `sync` boundary rides on `SYNC_INTERVAL` rather than every frame, so ordinary
 //! frames stay in flight and do not pay an ack round trip; the lag valve (`wait_lag`) is checked
-//! on that same cadence.
+//! on that same cadence. A flush that stays in flight without a sync arms a tail deadline
+//! ([`SyncTail`], shared with the message loop): when the server then goes silent, `run_established`
+//! commits the tail with a `sync` of its own instead of leaving the frame uncommitted until the
+//! 5 s heartbeat. The tail deadline is a sibling branch of the heartbeat in `run_established`'s
+//! select — the RFB read itself is a plain await that no select wraps, so a partially-read message
+//! can never be discarded by a cancellation.
 //!
 //! Phase 3 (D-15): when the client negotiated the `webrtc` capability AND the session carries a
 //! media channel, the decoded framebuffer goes out as H.264 over that channel instead of Guacamole
@@ -21,12 +26,12 @@ use base64::Engine as _;
 use bytes::Bytes;
 use guac_protocol::Instruction;
 use guac_session::{
-    connect_tcp, FramePacer, InputEvent, SessionCtx, SessionError, SessionTx, Status, LAG_GIVE_UP,
-    SYNC_INFLIGHT_LIMIT, SYNC_INTERVAL,
+    connect_tcp, FramePacer, InputEvent, SessionCtx, SessionError, SessionTx, Status, SyncTail,
+    LAG_GIVE_UP, SYNC_INFLIGHT_LIMIT,
 };
 use proto_media::VideoPipeline;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -90,6 +95,9 @@ where
     write(&mut wr, &hello).await?;
 
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(16);
+    // Shared tail tracker: the message loop arms/commits it from the flush
+    // cadence; this select commits the tail when the server goes silent.
+    let tail = Arc::new(Mutex::new(SyncTail::new()));
     let server = server_loop(
         rd,
         Decoder::new(settings.format),
@@ -98,15 +106,55 @@ where
         out_tx,
         size.clone(),
         settings.clone(),
+        tail.clone(),
     );
     tokio::pin!(server);
     let mut heartbeat = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        // Snapshot of the shared deadline; the branches below mutate it. The
+        // message loop arms the tail right before it sends the next update
+        // request, so the `out_rx` write below always gives this select an
+        // iteration that registers (or refreshes) the timer.
+        let tail_at = tail.lock().unwrap().deadline();
+        let tail_due = async {
+            match tail_at {
+                Some(t) => tokio::time::sleep_until(t).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
             _ = ctx.tx.cancelled() => return Ok(()),
+            // The tail is polled before client input on purpose: a sustained
+            // input burst — or a stream of events the VNC handler ignores and
+            // `continue`s past — keeps `ctx.events` continuously ready, and in a
+            // biased select that would otherwise starve the tail branch, so a
+            // due tail frame could wait indefinitely for the heartbeat. The RFB
+            // read is a plain await in the message loop, untouched by this
+            // ordering. Only cancellation outranks it.
+            _ = tail_due => {
+                // The server went silent with flushed-but-uncommitted frames:
+                // commit the tail now instead of waiting for the heartbeat.
+                // The RFB read in the message loop is a plain await (no select
+                // wraps it), so a partially-read message is untouched no matter
+                // when this fires. Re-check the shared tracker: a cadence sync
+                // in the message loop may have committed (and cleared) the tail
+                // while this timer was pending. The sync carries no lag check —
+                // it must not queue behind an ack wait. A client already at the
+                // inflight limit is not keeping up: defer to the next cadence
+                // slot so the bounded ACK backpressure still owns that stall
+                // and no sync leaks past the cap.
+                if tail.lock().unwrap().deadline().is_some() {
+                    if ctx.tx.unacked_at_least(SYNC_INFLIGHT_LIMIT) {
+                        tail.lock().unwrap().defer_tail(Instant::now());
+                    } else {
+                        tail.lock().unwrap().note_sync(Instant::now());
+                        ctx.tx.sync().await?;
+                    }
+                }
+            }
             result = &mut server => return result,
             Some(message) = out_rx.recv() => write(&mut wr, &message).await?,
             event = ctx.events.recv() => {
@@ -128,7 +176,12 @@ where
                 };
                 write(&mut wr, &message).await?;
             }
-            _ = heartbeat.tick() => ctx.tx.sync().await?,
+            _ = heartbeat.tick() => {
+                // The heartbeat sync commits whatever was still in flight; the
+                // cadence and tail clocks restart here like any other sync.
+                tail.lock().unwrap().note_sync(Instant::now());
+                ctx.tx.sync().await?;
+            }
         }
     }
 }
@@ -150,6 +203,11 @@ async fn write<W: AsyncWrite + Unpin>(wr: &mut W, bytes: &[u8]) -> Result<(), Se
 }
 
 /// Reads server messages until the connection ends; never returns `Ok`.
+// The eighth parameter is the shared sync-tail tracker ([`SyncTail`]) that the
+// message loop arms/commits and `run_established`'s select commits when the
+// server goes silent; it must be shared with the select loop, so it is passed
+// in rather than folded into an existing parameter.
+#[allow(clippy::too_many_arguments)]
 async fn server_loop<R: AsyncRead + Unpin>(
     mut rd: R,
     mut decoder: Decoder,
@@ -158,6 +216,7 @@ async fn server_loop<R: AsyncRead + Unpin>(
     out: mpsc::Sender<Vec<u8>>,
     size: Arc<AtomicU64>,
     settings: VncSettings,
+    tail: Arc<Mutex<SyncTail>>,
 ) -> Result<(), SessionError> {
     // Phase 3 (D-15): the client negotiated the `webrtc` capability AND the
     // session carries a media channel — only then does the decoded framebuffer
@@ -169,9 +228,12 @@ async fn server_loop<R: AsyncRead + Unpin>(
     // H.264 delivery state (webrtc_video only); rebuilt on geometry changes.
     let mut video: Option<VideoPipeline> = None;
     let mut last_flush: Option<Instant> = None;
-    let mut last_sync: Option<Instant> = None;
     let mut pacer = FramePacer::new();
     loop {
+        // The read is a plain await: no select wraps it, so a partially-read
+        // RFB message can never be discarded. The tail deadline that commits
+        // in-flight frames while the remote is silent lives in
+        // `run_established`'s select instead (shared `tail` below).
         match decoder.read_message(&mut rd, &mut screen).await? {
             Message::Update { resized } => {
                 if webrtc_video {
@@ -206,17 +268,33 @@ async fn server_loop<R: AsyncRead + Unpin>(
                         last_flush = Some(Instant::now());
                         // Sync on a cadence instead of every frame: the frames in
                         // between stay in flight, so only the sync pays the ack round
-                        // trip. The lag valve rides the same cadence.
-                        if last_sync.is_none_or(|t| t.elapsed() >= SYNC_INTERVAL) {
+                        // trip. The lag valve rides the same cadence. A flush that
+                        // stays in flight without a sync arms the tail deadline (the
+                        // next cadence slot) in the shared tracker — `run_established`
+                        // commits it if the server then goes silent; later flushes in
+                        // the same window do not push the deadline back. The cadence
+                        // decision is recorded before `tx.sync()` so a concurrent tail
+                        // commit sees the fresh cadence clock and cannot double-sync.
+                        let now = Instant::now();
+                        let synced = {
+                            let mut t = tail.lock().unwrap();
+                            if t.due_sync(now) {
+                                t.note_sync(now);
+                                true
+                            } else {
+                                t.note_unsynced_flush(now);
+                                false
+                            }
+                        };
+                        if synced {
                             tx.sync().await?;
-                            last_sync = Some(Instant::now());
                             // The lag valve's outcome is the pacer's congestion
                             // signal: waiting means the client is falling behind,
                             // so the flush spacing grows; clear checks shrink it
                             // back. If the session is already tearing down
                             // (client gone), wait_lag errors — treat that as
-                            // congested; the outer loop's cancelled branch ends
-                            // the session on the next iteration either way.
+                            // congested; the cancelled branch in
+                            // `run_established` ends the session either way.
                             let waited = tokio::select! {
                                 r = tx.wait_lag(SYNC_INFLIGHT_LIMIT) => r.unwrap_or(true),
                                 _ = tokio::time::sleep(LAG_GIVE_UP) => {
