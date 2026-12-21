@@ -108,7 +108,13 @@ location / {
 | `CRACAMOLE_SECURE_COOKIE` | 否 | `false` | Cookie 加 `Secure`（HTTPS 時啟用） |
 | `CRACAMOLE_TRUSTED_PROXIES` | 否 | 空 | 受信任代理 IP（逗號分隔） |
 | `CRACAMOLE_FONT_DIRS` | 否 | 系統字型路徑 | 額外 CJK 後備字型目錄 |
+| `CRACAMOLE_WEBRTC` | 否 | `1`（啟用） | WebRTC 媒體路徑開關；`0` 停用：瀏覽器不自動嘗試 H.264，直接走古典 JPEG/PNG 顯示路徑（server 端同時忽略 `?webrtc=1`，舊客戶端不會黑屏） |
+| `CRACAMOLE_TURN_URL` | 否 | 空 | TURN 中繼 URL，逗號分隔多個（例如 `turn:turn.example.com:3478?transport=udp`、`turns:turn.example.com:5349`）；每項必須以 `turn:`／`turns:` 開頭。設定後須一併提供帳號與密碼，否則啟動失敗 |
+| `CRACAMOLE_TURN_USER` | 否 | 空 | TURN 帳號（設定 `CRACAMOLE_TURN_URL` 時必填） |
+| `CRACAMOLE_TURN_CRED` | 否 | 空 | TURN 密碼（設定 `CRACAMOLE_TURN_URL` 時必填；只進 webrtc-rs ICE 設定，不寫入日誌、URL 或 Git） |
 | `LOG_LEVEL` | 否 | `info` | `error`／`warn`／`info`／`debug`／`trace` |
+
+WebRTC 媒體路徑（RDP／VNC 的 H.264）預設啟用，但 ICE host candidate 是伺服器位址；經只轉送 TCP/HTTPS 的 reverse proxy（NPM）從網際網路連線時，瀏覽器到不了該 candidate，需要 `CRACAMOLE_TURN_*` 設定的 TURN 中繼才能穿透。TURN 帳密有值而 URL 為空時只會記警告（TURN 停用）；URL 有值而帳密不全、或 URL 缺少 `turn:`／`turns:` scheme 時啟動失敗並指出變數名稱。
 
 ## Windows 桌面版
 

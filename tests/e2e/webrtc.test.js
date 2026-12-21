@@ -129,3 +129,30 @@ test('remotePoint maps element coordinates onto the remote desktop', async () =>
   assert.deepEqual(remotePoint(5, 6, null), { x: 5, y: 6 });
   assert.deepEqual(remotePoint(5, 6, { scale: 0 }), { x: 5, y: 6 });
 });
+
+// -------------------------------------------------------------------------------------------
+// The WebRTC media-path gate (CRACAMOLE_WEBRTC, exposed via GET /api/session): the
+// server flag is a hard gate — when off the browser never attempts WebRTC and
+// goes straight to the classic display path.
+// -------------------------------------------------------------------------------------------
+
+const loadGate = () =>
+  import(pathToFileURL(path.join(__dirname, '../../web/js/session/webrtc-gate.js')).href);
+
+test('resolveWebrtcEnabled follows the server flag when no session opinion', async () => {
+  const { resolveWebrtcEnabled } = await loadGate();
+  assert.equal(resolveWebrtcEnabled(undefined, true), true);
+  assert.equal(resolveWebrtcEnabled(undefined, false), false);
+  // An unknown flag (workspace flag not loaded yet) means off: the classic
+  // path always works.
+  assert.equal(resolveWebrtcEnabled(undefined, undefined), false);
+});
+
+test('resolveWebrtcEnabled lets an explicit request only narrow', async () => {
+  const { resolveWebrtcEnabled } = await loadGate();
+  // The fallback reopen's explicit false stays off even on an enabled server.
+  assert.equal(resolveWebrtcEnabled(false, true), false);
+  // An explicit true cannot override a disabled server.
+  assert.equal(resolveWebrtcEnabled(true, true), true);
+  assert.equal(resolveWebrtcEnabled(true, false), false);
+});

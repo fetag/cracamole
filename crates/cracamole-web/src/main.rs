@@ -27,6 +27,10 @@ async fn run() -> Result<(), String> {
         .unwrap_or_else(|_| "127.0.0.1:8080".into())
         .parse()
         .map_err(|_| "CRACAMOLE_HTTP_BIND 無效".to_string())?;
+    // The WebRTC switch and TURN relay (CRACAMOLE_WEBRTC, CRACAMOLE_TURN_*):
+    // parsed once per process; a half-configured TURN fails the startup with
+    // the exact variables to fix.
+    let webrtc = cracamole_web::WebRtcConfig::from_env()?;
     let shutdown = CancellationToken::new();
     // The daemon lives in this process and is reached over in-memory pipes: it has no
     // authentication, so it must not be reachable through any socket.
@@ -46,6 +50,7 @@ async fn run() -> Result<(), String> {
         // Phase 3 Stage 0d: one media registry per process, shared by the
         // tunnel and the signaling endpoint.
         media_registry: Arc::new(cracamole_web::media::MediaRegistry::default()),
+        webrtc,
     })
     .await?;
     let listener = TcpListener::bind(address)

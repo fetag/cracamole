@@ -112,6 +112,21 @@ pub async fn upgrade(
         .get(&id)
         .await
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "找不到連線"))?;
+    // The server-side WebRTC switch (CRACAMOLE_WEBRTC) is a hard gate: when
+    // it is off, `?webrtc=1` is ignored — no media channel and no `webrtc`
+    // handshake instruction — so even a stale client that still sends it gets
+    // the classic display path (never a black screen). The browser-side gate
+    // (web/js/session/webrtc-gate.js) keeps a current browser from asking in
+    // the first place.
+    let size = if !app.webrtc.enabled && size.wants_webrtc() {
+        tracing::warn!("ignoring ?webrtc=1: WebRTC is disabled server-side");
+        Size {
+            webrtc: None,
+            ..size
+        }
+    } else {
+        size
+    };
     let permit = app
         .tunnels
         .clone()
@@ -131,6 +146,7 @@ pub async fn upgrade(
         media_tx = Some(tx);
         let entry = app.media.get_or_create(&connection.id);
         entry.attach_rx(rx);
+        tracing::info!("web tunnel requested WebRTC media for {}", connection.id);
         Some(entry)
     } else {
         None
@@ -238,9 +254,19 @@ pub async fn webrtc_signal(
     headers: HeaderMap,
     Json(body): Json<SignalRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    tracing::info!("webrtc signal received for {id}");
     // Same auth + origin gate as the tunnel.
     app.auth.authorize(&headers).await?;
     auth::same_origin(&headers)?;
+    // The server-side switch is a hard gate for signaling too: a stale
+    // client that still posts an offer gets a clean rejection (its own
+    // fallback reopens the session on the classic display path).
+    if !app.webrtc.enabled {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "WebRTC 已由伺服器設定停用",
+        ));
+    }
     // The connection must exist.
     app.store
         .get(&id)
@@ -263,11 +289,16 @@ pub async fn webrtc_signal(
     // has been built yet, so nothing leaks).
     let offer = RTCSessionDescription::offer(body.sdp)
         .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "SDP 無效"))?;
-    // Build the session and answer.
-    let rtc = Arc::new(crate::rtc::RtcSession::new().await.map_err(|e| {
-        tracing::warn!("webrtc signal: session build failed: {e}");
-        ApiError::new(StatusCode::BAD_GATEWAY, "WebRTC 工作階段建立失敗")
-    })?);
+    // Build the session and answer. The TURN relay (if the operator
+    // configured one) rides along so the answer can carry relay candidates.
+    let rtc = Arc::new(
+        crate::rtc::RtcSession::new(app.webrtc.turn.clone())
+            .await
+            .map_err(|e| {
+                tracing::warn!("webrtc signal: session build failed: {e}");
+                ApiError::new(StatusCode::BAD_GATEWAY, "WebRTC 工作階段建立失敗")
+            })?,
+    );
     let answer = rtc.answer(offer).await.map_err(|e| {
         tracing::warn!("webrtc signal: answer failed: {e}");
         ApiError::new(StatusCode::BAD_GATEWAY, "WebRTC 協商失敗")

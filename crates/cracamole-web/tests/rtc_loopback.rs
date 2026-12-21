@@ -441,7 +441,7 @@ async fn negotiate_and_stream(session: &RtcSession, offerer: &mut Offerer) -> Re
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn h264_traverses_webrtc_loopback_and_decodes() {
     let result = tokio::time::timeout(OVERALL_TIMEOUT, async {
-        let session = RtcSession::new().await?;
+        let session = RtcSession::new(None).await?;
         let mut offerer = build_offerer().await?;
         let outcome = negotiate_and_stream(&session, &mut offerer).await;
         // Best-effort cleanup on every path; both closes are idempotent.
@@ -481,7 +481,7 @@ async fn media_channel_feeds_the_session_and_decodes() {
         entry.attach_rx(media_rx);
         let pump = spawn_media_pump(entry.clone());
 
-        let session = Arc::new(RtcSession::new().await?);
+        let session = Arc::new(RtcSession::new(None).await?);
         let mut offerer = build_offerer().await?;
 
         // Daemon-side streaming task: encode and write to the media channel

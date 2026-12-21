@@ -230,6 +230,10 @@ mod tests {
             trusted_proxies: Vec::new(),
             shutdown: CancellationToken::new(),
             media: Arc::new(crate::media::MediaRegistry::default()),
+            webrtc: crate::WebRtcConfig {
+                enabled: true,
+                turn: None,
+            },
         };
         let cancel = CancellationToken::new();
         let draft = crate::store::Draft {

@@ -2,6 +2,9 @@
 
 mod assets;
 mod auth;
+/// Startup environment parsing (the WebRTC switch and TURN relay); see
+/// [`WebRtcConfig`].
+mod config;
 /// Phase 3 Stage 0d: the daemon→browser H.264 media path (registry, entry and
 /// pump) that connects the Stage 0c media channel to the Stage 0b `RtcSession`.
 pub mod media;
@@ -13,6 +16,7 @@ use cracamole_store as store;
 pub mod rtc;
 mod trust;
 mod tunnel;
+pub use config::{TurnConfig, WebRtcConfig};
 pub use proxy::parse_trusted_proxies;
 
 use axum::{
@@ -69,6 +73,9 @@ pub struct WebConfig {
     /// tunnel and the signaling endpoint. The owner (main binary) creates one
     /// per process; tests create their own to observe lifecycle.
     pub media_registry: Arc<media::MediaRegistry>,
+    /// The server-side WebRTC switch and optional TURN relay, parsed from the
+    /// environment once at startup (`CRACAMOLE_WEBRTC`, `CRACAMOLE_TURN_*`).
+    pub webrtc: WebRtcConfig,
 }
 
 struct App {
@@ -80,6 +87,7 @@ struct App {
     trusted_proxies: Vec<std::net::IpAddr>,
     shutdown: CancellationToken,
     media: Arc<media::MediaRegistry>,
+    webrtc: WebRtcConfig,
 }
 
 #[derive(Debug)]
@@ -144,6 +152,7 @@ pub async fn router(config: WebConfig) -> Result<Router, String> {
         trusted_proxies: config.trusted_proxies,
         shutdown: config.shutdown,
         media: config.media_registry,
+        webrtc: config.webrtc,
     });
     Ok(Router::new()
         .route("/", get(|| async { Html(assets::index()) }))
@@ -291,7 +300,13 @@ async fn session(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     app.auth.authorize(&headers).await?;
-    Ok(Json(json!({"authenticated":true})))
+    // The `webrtc` field is the server-side switch (CRACAMOLE_WEBRTC): the
+    // browser reads it once at boot and resolves it per session (the gate in
+    // web/js/session/webrtc-gate.js). Off means the browser never attempts
+    // the H.264 media path and every session runs on the classic display.
+    Ok(Json(
+        json!({"authenticated":true, "webrtc": app.webrtc.enabled}),
+    ))
 }
 async fn list(
     State(app): State<Arc<App>>,

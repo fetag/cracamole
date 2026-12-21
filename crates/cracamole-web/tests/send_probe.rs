@@ -35,7 +35,7 @@ fn probe_offer() -> RTCSessionDescription {
 #[test]
 fn probe_answer_future_is_send() {
     assert_future_send(async {
-        let session = RtcSession::new().await.unwrap();
+        let session = RtcSession::new(None).await.unwrap();
         let _ = session.answer(probe_offer()).await;
     });
 }

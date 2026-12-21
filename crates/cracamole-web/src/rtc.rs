@@ -17,7 +17,11 @@
 //!   trickle them (and for the loopback test).
 //! - Binding address is `0.0.0.0:0`; the production address selection belongs
 //!   to Stage 0c.
-//! - No ICE servers are configured: loopback and LAN host candidates only.
+//! - ICE servers: none by default (loopback/LAN host candidates only). When
+//!   the operator configured a TURN relay (`crate::TurnConfig`, from
+//!   `CRACAMOLE_TURN_*`), the session also gathers relay candidates through
+//!   it — the traversal path for browsers behind an NPM that only forwards
+//!   TCP/HTTPS.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -39,11 +43,14 @@ use tokio::sync::{broadcast, watch};
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::peer_connection::{
-    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCIceCandidateInit,
-    RTCIceGatheringState, RTCPeerConnectionIceEvent, RTCPeerConnectionState,
+    PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler, RTCConfiguration,
+    RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceGatheringState, RTCIceServer,
+    RTCPeerConnectionIceEvent, RTCPeerConnectionState,
 };
 use webrtc::rtp_transceiver::RtpSender;
 use webrtc::runtime::default_runtime;
+
+use crate::TurnConfig;
 
 /// RTP packetization frame duration handed to the track: ~30 fps, matching
 /// the upstream webrtc-rs H.26x example. Each [`RtcSession::send_frame`]
@@ -89,6 +96,7 @@ struct SessionHandler {
 #[async_trait]
 impl PeerConnectionEventHandler for SessionHandler {
     async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        tracing::info!("webrtc ICE gathering state: {state}");
         if state == RTCIceGatheringState::Complete {
             // watch::send stores the value unconditionally; a completion that
             // lands before `answer` starts waiting is still observed.
@@ -97,6 +105,7 @@ impl PeerConnectionEventHandler for SessionHandler {
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        tracing::info!("webrtc connection state: {state}");
         let _ = self.connection_state.send(state);
     }
 
@@ -129,13 +138,30 @@ pub struct RtcSession {
     ice_candidate_tx: broadcast::Sender<RTCIceCandidateInit>,
 }
 
+/// The ICE configuration for a TURN-configured session: one ICE server
+/// carrying every configured TURN URL plus its credentials. webrtc-rs parses
+/// the URLs and rejects empty TURN credentials during gathering; the startup
+/// config (`crate::config::WebRtcConfig`) already refuses those, so this only
+/// hands the validated values over.
+fn ice_configuration(turn: &TurnConfig) -> RTCConfiguration {
+    RTCConfigurationBuilder::new()
+        .with_ice_servers(vec![RTCIceServer {
+            urls: turn.urls.clone(),
+            username: turn.username.clone(),
+            credential: turn.credential.clone(),
+        }])
+        .build()
+}
+
 impl RtcSession {
     /// Creates a session that sends a constrained-baseline H.264 video track.
     ///
     /// The peer connection binds `0.0.0.0:0` (loopback UDP for the Stage 0b
-    /// test; production address selection is Stage 0c). No offer has been
-    /// processed yet — call [`RtcSession::answer`] with the peer's offer.
-    pub async fn new() -> Result<Self, String> {
+    /// test; production address selection is Stage 0c). `turn` is the
+    /// operator-configured relay (`None` = host candidates only, the original
+    /// behaviour). No offer has been processed yet — call
+    /// [`RtcSession::answer`] with the peer's offer.
+    pub async fn new(turn: Option<TurnConfig>) -> Result<Self, String> {
         let mut media_engine = MediaEngine::default();
         media_engine
             .register_codec(h264_codec_parameters(), RtpCodecKind::Video)
@@ -155,12 +181,21 @@ impl RtcSession {
 
         let runtime = default_runtime()
             .ok_or_else(|| "no WebRTC async runtime compiled in (need runtime-tokio)".to_owned())?;
-        let pc = PeerConnectionBuilder::new()
+        let mut builder = PeerConnectionBuilder::new()
             .with_media_engine(media_engine)
             .with_interceptor_registry(registry)
             .with_handler(handler)
             .with_runtime(runtime)
-            .with_udp_addrs(vec!["0.0.0.0:0".to_owned()])
+            .with_udp_addrs(vec!["0.0.0.0:0".to_owned()]);
+        // TURN relay (internet traversal): with one configured, the session
+        // also gathers relay candidates. The log line counts URLs only — the
+        // URLs' hostnames identify the relay and the credential is a secret,
+        // neither belongs in the log.
+        if let Some(turn) = &turn {
+            tracing::info!("WebRTC ICE configured with {} TURN URL(s)", turn.urls.len());
+            builder = builder.with_configuration(ice_configuration(turn));
+        }
+        let pc = builder
             .build()
             .await
             .map_err(|e| format!("peer connection build failed: {e}"))?;
@@ -355,5 +390,40 @@ impl RtcSession {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(payload_type);
         Ok(payload_type)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The TURN configuration must reach the peer connection's ICE servers
+    /// verbatim (URLs, username, credential) — a dropped credential would
+    /// surface as webrtc-rs' `ErrNoTurnCredentials` during gathering, far
+    /// from the misconfiguration that caused it.
+    #[test]
+    fn ice_configuration_carries_the_turn_server() {
+        let turn = TurnConfig {
+            urls: vec![
+                "turn:turn.example.com:3478?transport=udp".to_owned(),
+                "turns:turn.example.com:5349".to_owned(),
+            ],
+            username: "relay-user".to_owned(),
+            credential: "relay-cred".to_owned(),
+        };
+        let configuration = ice_configuration(&turn);
+        let servers = configuration.ice_servers();
+        assert_eq!(servers.len(), 1, "one ICE server carries every URL");
+        assert_eq!(
+            servers[0],
+            RTCIceServer {
+                urls: vec![
+                    "turn:turn.example.com:3478?transport=udp".to_owned(),
+                    "turns:turn.example.com:5349".to_owned(),
+                ],
+                username: "relay-user".to_owned(),
+                credential: "relay-cred".to_owned(),
+            }
+        );
     }
 }

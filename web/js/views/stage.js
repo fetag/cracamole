@@ -4,6 +4,8 @@ import { identityText, inspectIdentity, saveIdentity } from './trust.js';
 import { endpoint, identityKind, protocolLabel } from '../util/protocols.js';
 import { createSession, loadGuacamole } from '../session/guac.js';
 import { CTRL_ALT_DEL, KEYS } from '../session/keys.js';
+import { resolveWebrtcEnabled } from '../session/webrtc-gate.js';
+import { state } from '../state.js';
 import { toast } from '../ui/toast.js';
 import { confirmAction } from '../ui/dialog.js';
 import { setChromeCollapsed, setDrawerOpen, setDrawerOverlay } from './drawer.js';
@@ -160,7 +162,7 @@ function explainMissingCredentials(connection, info) {
   };
 }
 
-export async function openSession(connection, { webrtc = true } = {}) {
+export async function openSession(connection, { webrtc } = {}) {
   if (current?.state === 'connected') {
     if (current.connection.id === connection.id) {
       setDrawerOpen(false);
@@ -219,10 +221,15 @@ export async function openSession(connection, { webrtc = true } = {}) {
     return;
   }
   if (current !== target) return;
+  // The server-side WebRTC switch (CRACAMOLE_WEBRTC, read into state at
+  // workspace entry) is a hard gate; the per-session request can only
+  // narrow it — the fallback reopen after a failed negotiation passes
+  // `false` and stays on the classic display path.
+  const webrtcEnabled = resolveWebrtcEnabled(webrtc, state.get('webrtcEnabled'));
   current.session = createSession({
     connection,
     mount: $('terminal'),
-    webrtc,
+    webrtc: webrtcEnabled,
     onRetryWithoutWebrtc: () => retryWithoutWebrtc(connection),
     onState: (state, info) => onSessionState(connection, state, info),
     onClipboard: text => { $('clipboard-text').value = text; },

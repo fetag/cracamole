@@ -49,6 +49,18 @@ async function enterWorkspace() {
   hideLogin();
   $('workspace').hidden = false;
   setDrawerOpen(true);
+  // The server-side WebRTC switch (CRACAMOLE_WEBRTC) arrives with the
+  // session check: GET /api/session answers {authenticated, webrtc}. This
+  // runs on both workspace entries (boot probe and fresh login) so every
+  // path resolves the flag. A failed fetch falls back to off — the classic
+  // display path always works, so the sessions keep functioning and the
+  // real failure (if any) surfaces through the calls below.
+  try {
+    const session = await api('/session');
+    state.set('webrtcEnabled', session?.webrtc !== false);
+  } catch {
+    state.set('webrtcEnabled', false);
+  }
   try {
     await loadProtocols();
     renderProtocolChoices();

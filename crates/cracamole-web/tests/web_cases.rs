@@ -4,7 +4,7 @@ use axum::{
     http::{Request, StatusCode},
     Router,
 };
-use cracamole_web::{media::MediaRegistry, router, WebConfig};
+use cracamole_web::{media::MediaRegistry, router, WebConfig, WebRtcConfig};
 use futures_util::{SinkExt, StreamExt};
 use guac_protocol::{BinaryFrame, Instruction, Mime, Parser};
 use guac_session::{BoxFuture, InputEvent, Params, ProtocolPlugin, SessionCtx, SessionError};
@@ -58,6 +58,35 @@ async fn app_with_registry(
         backend: backend.into(),
         shutdown,
         media_registry,
+        webrtc: WebRtcConfig {
+            enabled: true,
+            turn: None,
+        },
+    })
+    .await
+    .unwrap()
+}
+
+/// Like [`app`], but with a caller-supplied WebRTC switch (the
+/// `CRACAMOLE_WEBRTC` environment equivalent) so the disabled path — the
+/// browser-side gate, the ignored `?webrtc=1` and the rejected signaling —
+/// can be pinned down.
+async fn app_with_webrtc(
+    directory: &std::path::Path,
+    backend: SocketAddr,
+    shutdown: CancellationToken,
+    webrtc: WebRtcConfig,
+) -> Router {
+    router(WebConfig {
+        username: "admin".into(),
+        password: PASSWORD.into(),
+        data_dir: directory.into(),
+        secure_cookie: false,
+        trusted_proxies: Vec::new(),
+        backend: backend.into(),
+        shutdown,
+        media_registry: Arc::new(MediaRegistry::default()),
+        webrtc,
     })
     .await
     .unwrap()
@@ -617,6 +646,10 @@ async fn web_login_rate_limit_and_corrupt_storage_fail_explicitly() {
         backend: "127.0.0.1:1".parse::<SocketAddr>().unwrap().into(),
         shutdown: CancellationToken::new(),
         media_registry: Arc::new(MediaRegistry::default()),
+        webrtc: WebRtcConfig {
+            enabled: true,
+            turn: None,
+        },
     })
     .await;
     assert!(result.is_err());
@@ -642,6 +675,10 @@ async fn web_trusted_proxy_preserves_independent_login_limits() {
         backend: "127.0.0.1:1".parse::<SocketAddr>().unwrap().into(),
         shutdown: CancellationToken::new(),
         media_registry: Arc::new(MediaRegistry::default()),
+        webrtc: WebRtcConfig {
+            enabled: true,
+            turn: None,
+        },
     })
     .await
     .unwrap();
@@ -1410,6 +1447,194 @@ async fn web_webrtc_signaling_endpoint_gates() {
     shutdown.cancel();
 }
 
+/// The server-side WebRTC switch (`CRACAMOLE_WEBRTC`) reaches the browser
+/// through `GET /api/session`: the flag is `true` by default and `false`
+/// only when the operator disabled it. The browser reads it once at boot and
+/// resolves it per session (web/js/session/webrtc-gate.js).
+#[tokio::test]
+async fn web_session_endpoint_reports_the_webrtc_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    let enabled = app(dir.path(), "127.0.0.1:9".parse().unwrap(), shutdown.clone()).await;
+    let cookie = login(&enabled).await;
+    let (status, _, body) = call(
+        &enabled,
+        "GET",
+        "/api/session",
+        None,
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"authenticated": true, "webrtc": true}));
+    shutdown.cancel();
+
+    let dir = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    let disabled = app_with_webrtc(
+        dir.path(),
+        "127.0.0.1:9".parse().unwrap(),
+        shutdown.clone(),
+        WebRtcConfig {
+            enabled: false,
+            turn: None,
+        },
+    )
+    .await;
+    let cookie = login(&disabled).await;
+    let (status, _, body) = call(
+        &disabled,
+        "GET",
+        "/api/session",
+        None,
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!({"authenticated": true, "webrtc": false}));
+    shutdown.cancel();
+}
+
+/// With the server-side switch off, a `?webrtc=1` tunnel is ignored: the
+/// daemon never sees the `webrtc` handshake instruction and the session runs
+/// on the classic display path — a stale client gets a working screen, never
+/// a black one. (The media channel is absent for a second reason here: this
+/// test's backend is a plain TCP daemon, as in the enabled-path twin.)
+#[tokio::test]
+async fn web_tunnel_ignores_webrtc_when_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = backend.local_addr().unwrap();
+    tokio::spawn(guacd::serve(
+        backend,
+        Arc::new(guacd::Registry::new().with(CapsSpy)),
+        guacd::ServerConfig::default(),
+        shutdown.clone(),
+    ));
+    let service = app_with_webrtc(
+        dir.path(),
+        address,
+        shutdown.clone(),
+        WebRtcConfig {
+            enabled: false,
+            turn: None,
+        },
+    )
+    .await;
+    let cookie = login(&service).await;
+    let (_, _, connection) = call(
+        &service,
+        "POST",
+        "/api/connections",
+        Some(draft()),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web = listener.local_addr().unwrap();
+    let serving = service.clone();
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            serving.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { stop.cancelled().await })
+        .await
+        .unwrap();
+    });
+    // The client still asks for WebRTC — the server must ignore the request.
+    let url = format!(
+        "ws://{web}/api/connections/{}/tunnel?webrtc=1&width=320&height=160",
+        connection["id"].as_str().unwrap()
+    );
+    let mut request = url.as_str().into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("origin", format!("http://{web}").parse().unwrap());
+    request
+        .headers_mut()
+        .insert("cookie", cookie.parse().unwrap());
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", "guacamole".parse().unwrap());
+    let (mut socket, _response) = connect_async(request).await.unwrap();
+
+    let mut parser = Parser::new();
+    let mut log: Option<Vec<String>> = None;
+    while log.is_none() {
+        let message = tokio::time::timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Message::Text(text) = message {
+            parser.feed(text.as_bytes()).unwrap();
+            while let Some(i) = parser.next_instruction() {
+                if i.opcode == "log" {
+                    log = Some(i.args);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        log.unwrap(),
+        ["webrtc=false", "binary=false", "media=false"],
+        "the disabled switch must drop the webrtc handshake instruction"
+    );
+    shutdown.cancel();
+}
+
+/// With the server-side switch off, the signaling endpoint rejects even an
+/// authenticated, same-origin offer (403) — before any media entry or peer
+/// connection is created. A stale browser's own fallback reopens the session
+/// on the classic path, so the rejection is clean, not a black screen.
+#[tokio::test]
+async fn web_webrtc_signaling_disabled_server_rejects() {
+    let dir = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    let service = app_with_webrtc(
+        dir.path(),
+        "127.0.0.1:9".parse().unwrap(),
+        shutdown.clone(),
+        WebRtcConfig {
+            enabled: false,
+            turn: None,
+        },
+    )
+    .await;
+    let cookie = login(&service).await;
+    let (_, _, connection) = call(
+        &service,
+        "POST",
+        "/api/connections",
+        Some(draft()),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    let id = connection["id"].as_str().unwrap();
+    let (status, _, _) = call(
+        &service,
+        "POST",
+        &format!("/api/connections/{id}/webrtc"),
+        Some(json!({"sdp": "not-a-real-sdp"})),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "signaling against a disabled server must be 403"
+    );
+    shutdown.cancel();
+}
+
 /// Stage 0d lifecycle (unit level): the media entry's `shutdown` — what the
 /// tunnel runs when it closes — closes the sender session (releasing
 /// ICE/DTLS/UDP), clears the session slot and drops the daemon→web receiver.
@@ -1423,7 +1648,7 @@ async fn media_entry_shutdown_stops_media_and_closes_session() {
 
     // A real sender session, as the signaling endpoint would store. The test
     // holds the only Arc until the entry slot takes a clone.
-    let session = Arc::new(cracamole_web::rtc::RtcSession::new().await.unwrap());
+    let session = Arc::new(cracamole_web::rtc::RtcSession::new(None).await.unwrap());
     assert_eq!(Arc::strong_count(&session), 1, "test holds the only Arc");
     entry
         .store_rtc(Arc::clone(&session))
