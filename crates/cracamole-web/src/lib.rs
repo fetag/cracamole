@@ -10,8 +10,8 @@ mod tunnel;
 pub use proxy::parse_trusted_proxies;
 
 use axum::{
-    extract::{ConnectInfo, DefaultBodyLimit, Path, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State},
+    http::{header, request::Parts, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -20,8 +20,11 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
+
+/// 限制大型匯入／預覽端點的同時處理數，避免多個 6 MiB 請求同時佔用記憶體。
+const MAX_CONCURRENT_IMPORTS: usize = 4;
 
 /// How the web layer reaches the Guacamole daemon.
 #[derive(Clone)]
@@ -54,8 +57,46 @@ struct App {
     backend: BackendLink,
     tunnels: Arc<Semaphore>,
     probes: Arc<Semaphore>,
+    imports: Arc<Semaphore>,
     trusted_proxies: Vec<std::net::IpAddr>,
     shutdown: CancellationToken,
+}
+
+pub(crate) struct AuthorizedSameOrigin {
+    pub expires: std::time::Instant,
+    pub cancel: CancellationToken,
+}
+
+impl FromRequestParts<Arc<App>> for AuthorizedSameOrigin {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<App>,
+    ) -> Result<Self, Self::Rejection> {
+        let (expires, cancel) = state.auth.authorize(&parts.headers).await?;
+        auth::same_origin(&parts.headers)?;
+        Ok(Self { expires, cancel })
+    }
+}
+
+struct ImportGuard {
+    _permit: OwnedSemaphorePermit,
+}
+
+impl FromRequestParts<Arc<App>> for ImportGuard {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &Arc<App>,
+    ) -> Result<Self, Self::Rejection> {
+        let _ = AuthorizedSameOrigin::from_request_parts(parts, state).await?;
+        let permit = state.imports.clone().try_acquire_owned().map_err(|_| {
+            ApiError::new(StatusCode::TOO_MANY_REQUESTS, "匯入作業忙碌，請稍後再試")
+        })?;
+        Ok(Self { _permit: permit })
+    }
 }
 
 #[derive(Debug)]
@@ -117,6 +158,7 @@ pub async fn router(config: WebConfig) -> Result<Router, String> {
         backend: config.backend,
         tunnels: Arc::new(Semaphore::new(32)),
         probes: Arc::new(Semaphore::new(4)),
+        imports: Arc::new(Semaphore::new(MAX_CONCURRENT_IMPORTS)),
         trusted_proxies: config.trusted_proxies,
         shutdown: config.shutdown,
     });
@@ -283,11 +325,9 @@ struct ExportRequest {
 
 async fn export_connections(
     State(app): State<Arc<App>>,
-    headers: HeaderMap,
+    _auth: AuthorizedSameOrigin,
     Json(request): Json<ExportRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    app.auth.authorize(&headers).await?;
-    auth::same_origin(&headers)?;
     if request.ids.is_empty() || request.ids.len() > 100 {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -326,12 +366,9 @@ struct ImportRequest {
 }
 
 async fn import_preview(
-    State(app): State<Arc<App>>,
-    headers: HeaderMap,
+    _guard: ImportGuard,
     Json(request): Json<ImportRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    app.auth.authorize(&headers).await?;
-    auth::same_origin(&headers)?;
     let connections = store::portable::import(&request.content).map_err(|_| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -350,11 +387,9 @@ struct RenameGroupRequest {
 
 async fn rename_group(
     State(app): State<Arc<App>>,
-    headers: HeaderMap,
+    _auth: AuthorizedSameOrigin,
     Json(request): Json<RenameGroupRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    app.auth.authorize(&headers).await?;
-    auth::same_origin(&headers)?;
     let count = app
         .store
         .rename_group(&request.old, &request.new)
@@ -370,11 +405,9 @@ async fn rename_group(
 }
 async fn import_connections(
     State(app): State<Arc<App>>,
-    headers: HeaderMap,
+    _guard: ImportGuard,
     Json(request): Json<ImportRequest>,
 ) -> Result<Response, ApiError> {
-    app.auth.authorize(&headers).await?;
-    auth::same_origin(&headers)?;
     let drafts = store::portable::import(&request.content).map_err(|_| {
         ApiError::new(
             StatusCode::BAD_REQUEST,
@@ -402,11 +435,9 @@ async fn detail(
 }
 async fn create(
     State(app): State<Arc<App>>,
-    headers: HeaderMap,
+    _auth: AuthorizedSameOrigin,
     Json(draft): Json<store::Draft>,
 ) -> Result<Response, ApiError> {
-    app.auth.authorize(&headers).await?;
-    auth::same_origin(&headers)?;
     store::validate(&draft)?;
     let connection = app
         .store
@@ -419,12 +450,10 @@ async fn create(
 }
 async fn update(
     State(app): State<Arc<App>>,
+    _auth: AuthorizedSameOrigin,
     Path(id): Path<String>,
-    headers: HeaderMap,
     Json(draft): Json<store::Draft>,
 ) -> Result<Json<store::PublicConnection>, ApiError> {
-    app.auth.authorize(&headers).await?;
-    auth::same_origin(&headers)?;
     store::validate(&draft)?;
     app.store
         .save(Some(&id), draft)
@@ -435,11 +464,9 @@ async fn update(
 }
 async fn remove(
     State(app): State<Arc<App>>,
+    _auth: AuthorizedSameOrigin,
     Path(id): Path<String>,
-    headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
-    app.auth.authorize(&headers).await?;
-    auth::same_origin(&headers)?;
     if app.store.delete(&id).await.map_err(storage_error)? {
         tracing::info!("connection deleted: {id}");
         Ok(StatusCode::NO_CONTENT)

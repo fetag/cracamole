@@ -184,6 +184,16 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
                 dirty |= !pending.is_empty();
             }
             Some(clip_event) = clip_rx.recv() => {
+                // 只記錄事件種類，不記錄剪貼簿內容。
+                tracing::debug!(
+                    "RDP clipboard event: {}",
+                    match &clip_event {
+                        ClipEvent::FormatListRequested => "format-list-requested",
+                        ClipEvent::RemoteCopied(_) => "remote-copied",
+                        ClipEvent::DataRequested(_) => "data-requested",
+                        ClipEvent::RemoteText(_) => "remote-text",
+                    }
+                );
                 match clip_event {
                     ClipEvent::FormatListRequested => {
                         let formats: &[ClipboardFormat] = if local_clipboard.is_some() {
@@ -264,6 +274,7 @@ async fn clip_call(
     ) -> ironrdp_pdu::PduResult<CliprdrSvcMessages<ironrdp_cliprdr::Client>>,
 ) -> Result<(), SessionError> {
     let Some(channel) = stage.get_svc_processor_mut::<CliprdrClient>() else {
+        tracing::debug!("RDP clipboard channel is not available; operation skipped");
         return Ok(());
     };
     let messages = operation(channel).map_err(session_error)?;

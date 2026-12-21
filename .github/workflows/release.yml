@@ -1,0 +1,43 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      # 與完整映像使用同一個建置階段，產出靜態連結的 musl 執行檔。
+      - name: Build binary
+        run: |
+          docker build --target build -f docker/cracamole-web.Dockerfile -t build .
+          id=$(docker create build)
+          mkdir -p dist/context/licenses/cracamole dist/context/licenses/guacamole-common-js dist/context/licenses/DejaVu
+          docker cp "$id:/out/cracamole-web" dist/context/cracamole-web
+          docker rm "$id"
+          cp docker/cracamole-web.release.Dockerfile dist/context/Dockerfile
+          cp LICENSE dist/context/licenses/cracamole/
+          cp web/vendor/LICENSE web/vendor/NOTICE dist/context/licenses/guacamole-common-js/
+          cp crates/guac-terminal/assets/fonts/LICENSE-DejaVu dist/context/licenses/DejaVu/LICENSE
+      - name: Smoke test the runtime image
+        run: |
+          docker build -t smoke dist/context
+          docker run -d --name smoke --read-only --cap-drop ALL -e CRACAMOLE_ADMIN_PASSWORD=release-smoke-test smoke
+          for i in $(seq 1 60); do
+            docker exec smoke wget -q -O /dev/null http://127.0.0.1:8080/health && exit 0
+            sleep 1
+          done
+          docker logs smoke
+          exit 1
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          name=cracamole-web-x86_64-linux.tar.gz
+          tar -czf "$name" -C context .
+          sha256sum "$name" > "$name.sha256"
+          gh release create "$GITHUB_REF_NAME" "$name" "$name.sha256" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

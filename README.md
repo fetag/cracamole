@@ -116,6 +116,20 @@ sudo docker compose -p cracamole --env-file .env -f app/docker/compose.yml up -d
 
 容器以非特權使用者、唯讀根檔案系統、`cap_drop: [ALL]` 執行；連線設定以 bind mount 存於 `CRACAMOLE_HOST_DATA_DIR`。目標主機名稱由容器內解析，`localhost` 指容器本身。
 
+### 以預編譯檔部署
+
+推送 `v*` 標籤後，[`release.yml`](.github/workflows/release.yml) 會編譯 x86_64 Linux 執行檔並發布到 GitHub Releases。部署主機只下載、核對 SHA-256、打包成映像並重啟，不需編譯：
+
+```sh
+# 開發機
+git tag v0.1.1 && git push origin v0.1.1
+# 部署主機：在含 .env 的部署目錄執行（上述 app/ 結構），等 release 流程完成後執行
+cd /opt/cracamole
+sudo sh app/scripts/deploy.sh v0.1.1
+```
+
+腳本也支援原始碼直接放在部署目錄的結構（`docker/compose.yml`，專案名 `docker`）。compose 檔旁若有 `compose.lan.yml` 會一併套用。新版未通過健康檢查時自動回退到部署前的映像；要主動回退，指定舊版本標籤再執行一次。主機需有 `curl`。
+
 ### 本機執行
 
 ```powershell

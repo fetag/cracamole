@@ -488,7 +488,11 @@ async fn ssh_task(
             cmd = cmd_rx.recv() => {
                 let Some(cmd) = cmd else { break };
                 let r = match cmd {
-                    RemoteCmd::Data(d) => channel.data_bytes(encoding.encode_input(&d, settings.backspace)?).await,
+                    RemoteCmd::Data(d) | RemoteCmd::SecretData(d) => {
+                        channel
+                            .data_bytes(encoding.encode_input(&d, settings.backspace)?)
+                            .await
+                    }
                     RemoteCmd::Resize { cols, rows, width_px, height_px } => {
                         channel.window_change(cols as u32, rows as u32, width_px, height_px).await
                     }

@@ -37,9 +37,11 @@ async fn authorize(
     Ok((connection, probe))
 }
 
-async fn authorize_probe(app: &App, headers: &HeaderMap) -> Result<Probe, ApiError> {
-    let (expires, cancel) = app.auth.authorize(headers).await?;
-    auth::same_origin(headers)?;
+fn acquire_probe(
+    app: &App,
+    expires: Instant,
+    cancel: CancellationToken,
+) -> Result<Probe, ApiError> {
     let permit = app.probes.clone().try_acquire_owned().map_err(|_| {
         ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -53,6 +55,12 @@ async fn authorize_probe(app: &App, headers: &HeaderMap) -> Result<Probe, ApiErr
     })
 }
 
+async fn authorize_probe(app: &App, headers: &HeaderMap) -> Result<Probe, ApiError> {
+    let (expires, cancel) = app.auth.authorize(headers).await?;
+    auth::same_origin(headers)?;
+    acquire_probe(app, expires, cancel)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DraftProbe {
@@ -63,10 +71,10 @@ pub struct DraftProbe {
 
 pub async fn draft_identity(
     State(app): State<Arc<App>>,
-    headers: HeaderMap,
+    auth: crate::AuthorizedSameOrigin,
     Json(request): Json<DraftProbe>,
 ) -> Result<Json<Value>, ApiError> {
-    let probe = authorize_probe(&app, &headers).await?;
+    let probe = acquire_probe(&app, auth.expires, auth.cancel)?;
     let protocol = crate::protocols::info(&request.protocol)
         .filter(|info| {
             matches!(
@@ -227,6 +235,7 @@ mod tests {
                 .into(),
             tunnels: Arc::new(tokio::sync::Semaphore::new(32)),
             probes: Arc::new(tokio::sync::Semaphore::new(4)),
+            imports: Arc::new(tokio::sync::Semaphore::new(crate::MAX_CONCURRENT_IMPORTS)),
             trusted_proxies: Vec::new(),
             shutdown: CancellationToken::new(),
         };
