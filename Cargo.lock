@@ -3256,6 +3256,7 @@ version = "0.1.0"
 dependencies = [
  "aes 0.9.4",
  "base64 0.23.1",
+ "bytes",
  "des",
  "flate2",
  "getrandom 0.4.3",
@@ -3267,6 +3268,8 @@ dependencies = [
  "jpeg-encoder",
  "md-5 0.11.0",
  "num-bigint 0.4.8",
+ "openh264",
+ "proto-media",
  "tokio",
  "tracing",
 ]

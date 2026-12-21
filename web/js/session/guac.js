@@ -5,6 +5,7 @@ import { MODIFIER_KEYSYMS } from './keys.js';
 import { classify } from './reasons.js';
 import { encodeClipboard, receiveClipboard, sendClipboard } from './text.js';
 import { createBinaryTunnel } from './tunnel.js';
+import { fitVideo, remotePoint } from './video-fit.js';
 import { startWebRTC } from './webrtc.js';
 
 const keyboards = new WeakMap(); // Guacamole.Keyboard cannot be detached, so one per mount element
@@ -53,7 +54,7 @@ function keyboardFor(element) {
  * @param {(text:string) => void} options.onClipboard
  * @param {(modifiers:{ctrl:boolean, alt:boolean}) => void} options.onModifiers
  * @param {boolean} [options.webrtc=true]  attempt the H.264 WebRTC media path once
- *     connected (RDP only — the only protocol with a media channel)
+ *     connected (RDP and VNC — the protocols with a media channel)
  * @param {() => void} [options.onRetryWithoutWebrtc]  WebRTC failed; the caller reopens
  *     the same connection with webrtc:false (the classic JPEG/PNG path)
  */
@@ -135,13 +136,13 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
   let disposed = false;
   let webrtc = null; // startWebRTC handle, only while the media path runs
   let webrtcStarted = false; // one attempt per session; failure reopens without webrtc
-  // Phase 3 Stage 0e: the H.264 media path exists only in proto-rdp — the only
-  // plugin that delivers encoded frames over the media channel. Other
+  // Phase 3 (D-15): the H.264 media path exists in proto-rdp and proto-vnc —
+  // the plugins that deliver encoded frames over the media channel. Other
   // protocols keep the classic image path; opening them with `?webrtc=1`
   // would negotiate a peer connection that never carries frames and then
   // pointlessly reopen the session, so the attempt (and the tunnel parameter)
-  // is RDP-only.
-  const mediaPath = webrtcEnabled && connection.protocol === 'rdp';
+  // stays limited to those protocols.
+  const mediaPath = webrtcEnabled && (connection.protocol === 'rdp' || connection.protocol === 'vnc');
 
   function setState(next, info) {
     if (disposed || state === 'closed') return;
@@ -309,8 +310,27 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
         // Mouse events must keep flowing through the Guacamole client, so bind
         // a second Mouse to the video; the one on the hidden display element
         // simply stops receiving events. Keyboard focus stays on the mount.
+        // The video element's box is the fitted rectangle (video-view.js lays
+        // it out), so Guacamole.Mouse's element-local coordinates map onto remote
+        // desktop coordinates by dividing by the current fit scale: VNC keeps
+        // the server's fixed resolution and is often scaled down (a 2560x1440
+        // desktop in a smaller window), while an RDP stream that matches the
+        // window fits at ~1:1 and is unaffected.
         const videoMouse = new Guacamole.Mouse(video);
-        videoMouse.onmousedown = videoMouse.onmouseup = videoMouse.onmousemove = forwardMouse;
+        const forwardVideoMouse = mouseState => {
+          const geometry = fitVideo(
+            video.videoWidth,
+            video.videoHeight,
+            mount.clientWidth,
+            mount.clientHeight,
+          );
+          const point = remotePoint(mouseState.x, mouseState.y, geometry);
+          mouseState.x = point.x;
+          mouseState.y = point.y;
+          forwardMouse(mouseState);
+        };
+        videoMouse.onmousedown = videoMouse.onmouseup = videoMouse.onmousemove =
+          forwardVideoMouse;
       },
       onFail: () => {
         if (disposed) return;

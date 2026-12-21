@@ -210,11 +210,12 @@
   resize: none;
 }
 
-/* WebRTC video (Phase 3 Stage 0e): the H.264 stream renders here once the
+/* WebRTC video (Phase 3 Stage 0e, D-15): the H.264 stream renders here once the
    peer connection is ready, replacing the Guacamole canvas. Before the first
    metadata it letterboxes inside the mount; afterwards the script lays it out
-   1:1 with the stream resolution (top-left, like the classic display
-   element), and the mount clips any overflow. */
+   fitted to the mount (largest rectangle at or below 1:1 with the stream's
+   aspect, centered — letterboxed like the classic display element), and the
+   mount clips any overflow. */
 .terminal-video {
   position: absolute;
   inset-block-start: 0;

@@ -5,6 +5,12 @@
 //! can display. A `sync` boundary rides on `SYNC_INTERVAL` rather than every frame, so ordinary
 //! frames stay in flight and do not pay an ack round trip; the lag valve (`wait_lag`) is checked
 //! on that same cadence.
+//!
+//! Phase 3 (D-15): when the client negotiated the `webrtc` capability AND the session carries a
+//! media channel, the decoded framebuffer goes out as H.264 over that channel instead of Guacamole
+//! image instructions — the same delivery state (proto_media::VideoPipeline) and gate as proto-rdp.
+//! The pull-based throttling is unchanged: the next update request is only sent after the frame
+//! was delivered, so a fast VNC server still cannot outrun the receiver.
 
 use crate::decode::{Decoder, Message};
 use crate::handshake::{handshake, ServerInit};
@@ -12,11 +18,13 @@ use crate::messages;
 use crate::screen::Screen;
 use crate::settings::VncSettings;
 use base64::Engine as _;
+use bytes::Bytes;
 use guac_protocol::Instruction;
 use guac_session::{
     connect_tcp, FramePacer, InputEvent, SessionCtx, SessionError, SessionTx, Status, LAG_GIVE_UP,
     SYNC_INFLIGHT_LIMIT, SYNC_INTERVAL,
 };
+use proto_media::VideoPipeline;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,6 +42,10 @@ fn pack(size: (u32, u32)) -> u64 {
 }
 fn unpack(v: u64) -> (u32, u32) {
     ((v >> 32) as u32, v as u32)
+}
+
+fn video_error(e: impl std::fmt::Display) -> SessionError {
+    SessionError::plugin(Status::UpstreamError, format!("VNC session error: {e}"))
 }
 
 pub async fn run_vnc(mut ctx: SessionCtx, settings: VncSettings) -> Result<(), SessionError> {
@@ -147,38 +159,73 @@ async fn server_loop<R: AsyncRead + Unpin>(
     size: Arc<AtomicU64>,
     settings: VncSettings,
 ) -> Result<(), SessionError> {
+    // Phase 3 (D-15): the client negotiated the `webrtc` capability AND the
+    // session carries a media channel — only then does the decoded framebuffer
+    // go out as H.264. Without a channel (standalone guacd, or a web tunnel
+    // that has not wired the RtcSession yet) the classic display path stays in
+    // charge, so a `?webrtc=1` client never ends up with a black screen (same
+    // gate as proto-rdp).
+    let webrtc_video = tx.caps().webrtc && tx.has_media();
+    // H.264 delivery state (webrtc_video only); rebuilt on geometry changes.
+    let mut video: Option<VideoPipeline> = None;
     let mut last_flush: Option<Instant> = None;
     let mut last_sync: Option<Instant> = None;
     let mut pacer = FramePacer::new();
     loop {
         match decoder.read_message(&mut rd, &mut screen).await? {
             Message::Update { resized } => {
-                if let Some(t) = last_flush {
-                    tokio::time::sleep_until(t + pacer.interval()).await;
-                }
-                if tx.flush_display(&mut screen.display).await? {
-                    last_flush = Some(Instant::now());
-                    // Sync on a cadence instead of every frame: the frames in
-                    // between stay in flight, so only the sync pays the ack round
-                    // trip. The lag valve rides the same cadence.
-                    if last_sync.is_none_or(|t| t.elapsed() >= SYNC_INTERVAL) {
-                        tx.sync().await?;
-                        last_sync = Some(Instant::now());
-                        // The lag valve's outcome is the pacer's congestion
-                        // signal: waiting means the client is falling behind,
-                        // so the flush spacing grows; clear checks shrink it
-                        // back. If the session is already tearing down
-                        // (client gone), wait_lag errors — treat that as
-                        // congested; the outer loop's cancelled branch ends
-                        // the session on the next iteration either way.
-                        let waited = tokio::select! {
-                            r = tx.wait_lag(SYNC_INFLIGHT_LIMIT) => r.unwrap_or(true),
-                            _ = tokio::time::sleep(LAG_GIVE_UP) => {
-                                tracing::warn!("client did not acknowledge frames for {LAG_GIVE_UP:?}; continuing");
-                                true
-                            }
-                        };
-                        pacer.note_lag_check(waited);
+                if webrtc_video {
+                    if resized {
+                        // Geometry changed: the H.264 pipeline is rebuilt
+                        // from the new desktop size on the next frame.
+                        video = None;
+                    }
+                    let (w, h) = screen.size();
+                    if video.is_none() {
+                        video = Some(VideoPipeline::new(w, h).map_err(|e| {
+                            video_error(format!("H.264 encoder setup failed: {e}"))
+                        })?);
+                    }
+                    // The framebuffer is the full desktop (w*h*4 RGBA bytes);
+                    // VideoPipeline pads an odd geometry with black.
+                    let frame = video
+                        .as_mut()
+                        .expect("pipeline initialized above")
+                        .encode_frame(screen.display.framebuffer(), w as usize, h as usize)
+                        .map_err(|e| video_error(format!("H.264 encoding failed: {e}")))?;
+                    // A closed media channel (front end gone) ends the session
+                    // as SessionError::Closed. Pull throttling stays intact:
+                    // the update request below is only sent after the frame
+                    // was delivered, so the server never outruns the receiver.
+                    tx.send_media(Bytes::from(frame.data)).await?;
+                } else {
+                    if let Some(t) = last_flush {
+                        tokio::time::sleep_until(t + pacer.interval()).await;
+                    }
+                    if tx.flush_display(&mut screen.display).await? {
+                        last_flush = Some(Instant::now());
+                        // Sync on a cadence instead of every frame: the frames in
+                        // between stay in flight, so only the sync pays the ack round
+                        // trip. The lag valve rides the same cadence.
+                        if last_sync.is_none_or(|t| t.elapsed() >= SYNC_INTERVAL) {
+                            tx.sync().await?;
+                            last_sync = Some(Instant::now());
+                            // The lag valve's outcome is the pacer's congestion
+                            // signal: waiting means the client is falling behind,
+                            // so the flush spacing grows; clear checks shrink it
+                            // back. If the session is already tearing down
+                            // (client gone), wait_lag errors — treat that as
+                            // congested; the outer loop's cancelled branch ends
+                            // the session on the next iteration either way.
+                            let waited = tokio::select! {
+                                r = tx.wait_lag(SYNC_INFLIGHT_LIMIT) => r.unwrap_or(true),
+                                _ = tokio::time::sleep(LAG_GIVE_UP) => {
+                                    tracing::warn!("client did not acknowledge frames for {LAG_GIVE_UP:?}; continuing");
+                                    true
+                                }
+                            };
+                            pacer.note_lag_check(waited);
+                        }
                     }
                 }
                 let (w, h) = screen.size();

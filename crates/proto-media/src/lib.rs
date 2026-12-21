@@ -6,17 +6,23 @@
 //! - [`VideoEncoder`] is the common trait a software encoder (currently
 //!   [`OpenH264Encoder`]) and a future hardware encoder (Stage 1, D-09) share.
 //! - Input is always RGBA (row-major, `width * height * 4` bytes), which is
-//!   what the RDP pipeline produces; output is always an H.264 Annex-B
-//!   bitstream, which is what browsers and WebRTC expect.
+//!   what the protocol plugins' decoded desktops are; output is always an
+//!   H.264 Annex-B bitstream, which is what browsers and WebRTC expect.
 //! - [`EncodedFrame::keyframe`] marks IDR frames so transports can request
 //!   recovery (PLI/FIR) and reconnecting peers can resynchronize.
+//! - [`VideoPipeline`] is the delivery state the protocol plugins (proto-rdp,
+//!   proto-vnc) share: an encoder plus an even-dimensioned RGBA scratch,
+//!   rebuilt whenever the desktop geometry changes.
 //!
 //! The encoder is intentionally narrow for this stage: fixed resolution
-//! (resize handling belongs to Stage 2), no WebRTC, no RDP integration.
+//! (resize handling belongs to Stage 2), no WebRTC session logic — the media
+//! channel lives in guac-session and the web layer.
 
 mod encoder;
+mod pipeline;
 
 pub use encoder::OpenH264Encoder;
+pub use pipeline::VideoPipeline;
 
 /// One encoded H.264 frame.
 #[derive(Debug, Clone, PartialEq, Eq)]

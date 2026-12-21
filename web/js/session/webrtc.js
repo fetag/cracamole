@@ -1,8 +1,9 @@
-// WebRTC media path (Phase 3 Stage 0e): once the tunnel is connected, negotiate
-// a receive-only H.264 peer connection against the daemon signaling endpoint
-// and render the decoded stream into a <video> element inside the mount. The
-// caller (guac.js) only attempts this for RDP — the only plugin that delivers
-// encoded frames over the media channel.
+// WebRTC media path (Phase 3 Stage 0e, extended to VNC in D-15): once the
+// tunnel is connected, negotiate a receive-only H.264 peer connection against
+// the daemon signaling endpoint. The decoded stream renders through the
+// video view (video-view.js), which lays it out fitted to the mount. The
+// caller (guac.js) only attempts this for RDP and VNC — the plugins that
+// deliver encoded frames over the media channel.
 //
 // Signaling is non-trickle, matching the server: the browser waits for ICE
 // gathering to finish, posts the complete offer to
@@ -16,6 +17,7 @@
 // without `?webrtc=1`.
 
 import { api } from '../api.js';
+import { createVideoView } from './video-view.js';
 
 // Overall budget: offer → answer → ICE/DTLS connect → first track.
 const OFFER_TIMEOUT_MS = 8000;
@@ -80,22 +82,18 @@ export function startWebRTC({ connectionId, mount, onFail, onReady }) {
   let stopped = false;
   let settled = false;
   let pc = null;
-  let video = null;
   let timer = null;
   let gatheringCleanup = null;
   let trackReceived = false;
+
+  // The video view lays the stream out fitted to the mount and reports every
+  // layout attempt back through ready().
+  const view = createVideoView(mount, () => ready());
 
   const clearTimer = () => {
     if (timer !== null) {
       window.clearTimeout(timer);
       timer = null;
-    }
-  };
-
-  const removeVideo = () => {
-    if (video) {
-      video.remove();
-      video = null;
     }
   };
 
@@ -117,7 +115,7 @@ export function startWebRTC({ connectionId, mount, onFail, onReady }) {
     settled = true;
     clearTimer();
     closePeer();
-    removeVideo();
+    view.dispose();
     onFail();
   };
 
@@ -127,23 +125,11 @@ export function startWebRTC({ connectionId, mount, onFail, onReady }) {
     // Require real frame dimensions: a peer that connects but never delivers
     // a frame would otherwise hide the canvas and show a black video; with
     // this gate such a session runs out the 8-second budget into onFail().
+    const video = view.element();
     if (!video || !video.videoWidth || !video.videoHeight) return;
     settled = true;
     clearTimer();
     onReady(video);
-  };
-
-  // Lay the element out 1:1 with the stream resolution, top-left, exactly like
-  // the classic display element (the mount clips any overflow). Before the
-  // first metadata the class letterboxes it inside the mount instead. Inline
-  // geometry is the one place this module writes styles: it is per-stream
-  // runtime data, which no class or token can express (the vendor display does
-  // the same for its own canvas).
-  const resizeVideo = () => {
-    if (!video || !video.videoWidth || !video.videoHeight) return;
-    video.style.width = video.videoWidth + 'px';
-    video.style.height = video.videoHeight + 'px';
-    ready();
   };
 
   const onTrack = event => {
@@ -151,18 +137,7 @@ export function startWebRTC({ connectionId, mount, onFail, onReady }) {
     const stream = event.streams && event.streams.length > 0
       ? event.streams[0]
       : new MediaStream([event.track]);
-    if (!video) {
-      video = document.createElement('video');
-      video.className = 'terminal-video';
-      video.setAttribute('aria-label', '遠端桌面畫面');
-      video.autoplay = true;
-      video.muted = true;
-      video.playsInline = true;
-      video.addEventListener('loadedmetadata', resizeVideo);
-      video.addEventListener('resize', resizeVideo);
-      mount.append(video);
-    }
-    video.srcObject = stream;
+    view.attach(stream);
     trackReceived = true;
     ready();
   };
@@ -241,7 +216,7 @@ export function startWebRTC({ connectionId, mount, onFail, onReady }) {
     stopped = true;
     clearTimer();
     closePeer();
-    removeVideo();
+    view.dispose();
   };
 
   timer = window.setTimeout(fail, OFFER_TIMEOUT_MS);
