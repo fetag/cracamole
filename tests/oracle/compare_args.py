@@ -17,7 +17,8 @@ def instruction(text):
         if not length.isascii() or not length.isdecimal():
             raise ValueError("invalid length")
         count = int(length)
-        if count > 8192 or len(elements) >= 128:
+        # 與 guac-protocol 的 MAX_ELEMENT_LEN 一致（大於 C 版的 8192）。
+        if count > 65536 or len(elements) >= 128:
             raise ValueError("protocol limit exceeded")
         end = dot + 1 + count
         if len(text) <= end:
