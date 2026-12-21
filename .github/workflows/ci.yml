@@ -107,7 +107,7 @@ jobs:
           docker compose -p cracamole-e2e -f docker/compose.e2e.yml up -d --no-build --wait
           cd tests/e2e
           npm ci
-          npx playwright install --with-deps chromium
+          npx playwright install --with-deps chromium firefox webkit
           npm test
           cd ../..
           python scripts/validate_web_container.py
