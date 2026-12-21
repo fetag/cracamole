@@ -101,6 +101,7 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
   // Re-fit when the remote display changes size (server-side resize).
   display.onresize = fitDisplay;
   const host = document.createElement('div');
+  host.className = 'display-host';
   host.append(display.getElement());
   mount.append(host);
   const mobileInput = document.createElement('textarea');
