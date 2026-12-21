@@ -101,6 +101,63 @@ fn dirty_out_of_bounds_is_clipped() {
     assert!(!d.is_dirty());
 }
 
+#[test]
+fn dirty_06_wide_horizontal_gap_splits_without_changing_replayed_pixels() {
+    let mut d = Display::new(400, 64);
+    d.fill_rect(Rect::new(0, 0, 400, 64), [25, 25, 25, 255]);
+    let mut replay = DisplayReplay::new();
+    for i in d.flush() {
+        replay.apply(&i);
+    }
+    // The islands need not have identical heights. The update on the right
+    // is marked first, but the bands have stable left-to-right order.
+    let left = Rect::new(8, 10, 32, 24);
+    let right = Rect::new(352, 18, 32, 30);
+    d.fill_rect(right, [30, 100, 60, 255]);
+    d.fill_rect(left, [100, 10, 60, 255]);
+    assert_eq!(d.dirty_bands(), [left, right]);
+    for i in d.flush() {
+        replay.apply(&i);
+    }
+    assert!(replay.unsupported.is_empty());
+    for y in 0..64 {
+        for x in 0..400 {
+            assert_eq!(replay.pixel(0, x, y), d.pixel(x as u32, y as u32));
+        }
+    }
+}
+
+#[test]
+fn dirty_07_small_gap_or_a_bridge_keeps_one_band() {
+    let mut d = Display::new(400, 64);
+    clean(&mut d);
+    d.mark_dirty(Rect::new(8, 10, 32, 24));
+    d.mark_dirty(Rect::new(42, 10, 32, 24));
+    assert_eq!(d.dirty_bands(), [Rect::new(8, 10, 66, 24)]);
+    clean(&mut d);
+    d.mark_dirty(Rect::new(8, 10, 32, 24));
+    d.mark_dirty(Rect::new(352, 10, 32, 24));
+    d.mark_dirty(Rect::new(32, 22, 340, 1));
+    assert_eq!(d.dirty_bands(), [Rect::new(8, 10, 376, 24)]);
+}
+
+#[test]
+fn dirty_08_split_budget_bounds_extra_bands() {
+    let mut d = Display::new(1024, 256);
+    clean(&mut d);
+    for y in (0..256).step_by(8) {
+        d.mark_dirty(Rect::new(0, y, 8, 6));
+        d.mark_dirty(Rect::new(1016, y, 8, 6));
+    }
+    let bands = d.dirty_bands();
+    assert_eq!(bands.len(), 32 + 8); // 32 preexisting row runs and at most 8 splits.
+    for y in (0..256).step_by(8) {
+        for dirty in [Rect::new(0, y, 8, 6), Rect::new(1016, y, 8, 6)] {
+            assert!(bands.iter().any(|band| band.intersection(&dirty) == dirty));
+        }
+    }
+}
+
 // ---- DP-FLUSH: round-trip through the replay client ----
 #[test]
 fn flush_02_png_roundtrip_pixels() {
@@ -140,6 +197,39 @@ fn flush_03_incremental_updates_only_changed_region() {
     }
     assert_eq!(rp.pixel(0, 10, 10), Some([255, 0, 0, 255]));
     assert_eq!(rp.pixel(0, 9, 9), Some([1, 1, 1, 255]));
+}
+
+#[test]
+fn flush_measured_reports_raw_codec_bytes_and_preserves_text_output() {
+    use base64::Engine;
+    use guac_display::FlushMetrics;
+
+    let mut measured = Display::new(256, 256);
+    let mut normal = Display::new(256, 256);
+    for d in [&mut measured, &mut normal] {
+        d.set_jpeg_enabled(true);
+        d.flush();
+        d.fill_rect(Rect::new(8, 10, 16, 16), [25, 25, 25, 255]);
+        d.fill_rect(Rect::new(8, 40, 128, 128), [220, 20, 40, 255]);
+    }
+    let (instructions, metrics) = measured.flush_measured();
+    assert_eq!(instructions, normal.flush());
+    let raw_bytes: usize = instructions
+        .iter()
+        .filter(|i| i.opcode == "blob")
+        .map(|i| {
+            base64::engine::general_purpose::STANDARD
+                .decode(&i.args[1])
+                .unwrap()
+                .len()
+        })
+        .sum();
+    assert_eq!(metrics.encoded_pixels, 16 * 16 + 128 * 128);
+    assert_eq!(metrics.encoded_bytes, raw_bytes);
+    assert_eq!((metrics.png_bands, metrics.jpeg_bands), (1, 1));
+    let (instructions, metrics) = measured.flush_measured();
+    assert!(instructions.is_empty());
+    assert_eq!(metrics, FlushMetrics::default());
 }
 
 #[test]

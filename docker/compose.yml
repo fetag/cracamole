@@ -31,13 +31,19 @@ services:
   # directly, so the media is relayed through coturn. Forward the relay port
   # range (UDP) from your public entry point (router / NPM) to this host, and
   # set CRACAMOLE_TURN_* in .env (see docker/turnserver.conf and README).
-  # Comment this service out if you only use WebRTC on a direct LAN.
+  # Start explicitly with --profile turn after installing a private config.
   coturn:
+    profiles: [turn]
     image: coturn/coturn:latest
     network_mode: host
     # --no-cli (long form): the image's entrypoint expands args with
     # `eval "echo $i"`, which would swallow a bare `-n` (echo's own flag).
     command: ["--no-cli", "-c", "/etc/coturn/turnserver.conf"]
     volumes:
-      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+      - type: bind
+        source: ${CRACAMOLE_TURN_CONFIG:-/etc/cracamole/turnserver.conf}
+        target: /etc/coturn/turnserver.conf
+        read_only: true
+        bind:
+          create_host_path: false
     restart: unless-stopped

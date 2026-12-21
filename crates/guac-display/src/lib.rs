@@ -5,5 +5,7 @@
 mod display;
 mod rect;
 
-pub use display::{CopyOp, Display, FlushItem, COMP_OVER, MAX_BLOB_BYTES, MAX_DIMENSION};
+pub use display::{
+    CopyOp, Display, FlushItem, FlushMetrics, COMP_OVER, MAX_BLOB_BYTES, MAX_DIMENSION,
+};
 pub use rect::Rect;

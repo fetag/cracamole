@@ -63,6 +63,56 @@ test('parseAnswer accepts only a non-empty string sdp', async () => {
   assert.equal(parseAnswer(['v=0']), null);
 });
 
+test('post-start transport failure triggers fallback once', async t => {
+  const { startWebRTC } = await load();
+  let peer;
+  let fallback = 0;
+  let removed = 0;
+  const video = {
+    videoWidth: 640, videoHeight: 480, style: {},
+    setAttribute() {}, addEventListener() {}, remove() { removed++; },
+  };
+  const mocks = {
+    window: { setTimeout, clearTimeout },
+    document: { createElement: () => video },
+    RTCPeerConnection: class {
+      constructor() { peer = this; this.iceGatheringState = 'complete'; }
+      addTransceiver() { return {}; }
+      createOffer() { return { sdp: 'offer' }; }
+      setLocalDescription(offer) { this.localDescription = offer; }
+      setRemoteDescription() {
+        this.connectionState = 'connected';
+        this.ontrack({ streams: [{}] });
+      }
+      close() {}
+    },
+    fetch: async (_, request) => {
+      assert.equal(JSON.parse(request.body).tunnel_id, 'tunnel-1');
+      return { ok: true, json: async () => ({ sdp: 'answer' }) };
+    },
+  };
+  for (const [key, value] of Object.entries(mocks)) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, key);
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
+    t.after(() => original ? Object.defineProperty(globalThis, key, original) : delete globalThis[key]);
+  }
+  let ready;
+  const firstFrame = new Promise(resolve => { ready = resolve; });
+  const handle = startWebRTC({
+    connectionId: 'connection-1', tunnelId: 'tunnel-1',
+    mount: { clientWidth: 640, clientHeight: 480, append() {} },
+    onReady: ready, onFail: () => { fallback++; },
+  });
+  t.after(() => handle.stop());
+  assert.equal(await firstFrame, video);
+  const failed = peer.onconnectionstatechange;
+  peer.connectionState = 'failed';
+  failed();
+  failed();
+  assert.equal(fallback, 1);
+  assert.equal(removed, 1);
+});
+
 // -------------------------------------------------------------------------------------------
 // Video fit and pointer mapping (Phase 3 D-15, the VNC extension): the stream
 // resolution is fixed, so the <video> element is laid out fitted to the mount

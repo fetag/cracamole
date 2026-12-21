@@ -186,6 +186,8 @@ location / {
 
 WebRTC 媒體路徑（RDP／VNC 的 H.264）預設啟用，但 ICE host candidate 是伺服器位址；經只轉送 TCP/HTTPS 的 reverse proxy（NPM）從網際網路連線時，瀏覽器到不了該 candidate，需要 `CRACAMOLE_TURN_*` 設定的 TURN 中繼才能穿透。TURN 帳密有值而 URL 為空時只會記警告（TURN 停用）；URL 有值而帳密不全、或 URL 缺少 `turn:`／`turns:` scheme 時啟動失敗並指出變數名稱。
 
+TURN relay 預設不啟動。若要使用內附的 coturn 服務，請以 `docker/turnserver.conf` 為範本建立自己的設定，先更換範例帳密，再將設定放在主機 `/etc/cracamole/turnserver.conf`（或用 `CRACAMOLE_TURN_CONFIG` 指定其他路徑），啟動 Compose 時加上 `--profile turn`。
+
 ### 硬體編碼（VA-API，僅 Linux）
 
 RDP／VNC 的 H.264 媒體路徑（WebRTC）在執行期自動選擇編碼器。工廠是延遲且非阻塞的：只檢查幾何閘門、查詢每程序探測快取、配置一個隔離 worker thread 並回傳 proxy；驅動交握、編碼器建構、每一次 FFI 編碼與拆解（Drop）全部在該 worker 上執行，驅動狀態（fd、display、context、surfaces）從頭到尾不離開 worker，session task 永不同步等待驅動，且 RDP 媒體等待可被 session 取消中斷（不會硬等編碼預算結束）。探測在首幀觸發，**逐一驗證每個候選 DRM 節點的完整編碼能力**：分別實際載入 libva 核心（`libva.so.2`）與 DRM 後端（`libva-drm.so.2`）、開啟節點、初始化驅動、查詢能力（緩衝區大小由標準 `vaMaxNumProfiles`／`vaMaxNumEntrypoints` 配置契約決定）、建構編碼器、試編一幀，並以軟體解碼驗證（Annex-B 結構、SPS 接收端封包、尺寸、亮度極性）；第一個全數通過的節點連同其開啟模式（read-write／read-only）綁定進快取，之後的連線只重開該節點、不再列舉——「初始化成功但不能編碼」的節點（如 decode-only 裝置）會被跳過，不會掩蓋後方可編碼的節點，也不會把失敗快取成永久軟體。任何一步失敗（未安裝 libva、無 GPU、權限不足、不支援的尺寸、初始化或編碼失敗、驅動掛住）都在有界預算內回退內建 OpenH264 軟體編碼器：首幀單一啟動預算 3 秒（涵蓋探測＋建構＋首幀），後續幀每幀 2 秒；逾時或錯誤時，同一幀以軟體 IDR 重試交付，且該連線終身軟體。探測結果每程序快取一次（失敗也快取，之後的連線直接軟體、不再 spawn worker）。

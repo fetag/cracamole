@@ -78,7 +78,7 @@ export function parseAnswer(payload) {
  * @returns {{stop: () => void}}  stop() closes the peer connection and removes
  *     the video; safe to call multiple times and after settle
  */
-export function startWebRTC({ connectionId, mount, onFail, onReady }) {
+export function startWebRTC({ connectionId, tunnelId, mount, onFail, onReady }) {
   let stopped = false;
   let settled = false;
   let pc = null;
@@ -111,11 +111,8 @@ export function startWebRTC({ connectionId, mount, onFail, onReady }) {
   };
 
   const fail = () => {
-    if (stopped || settled) return;
-    settled = true;
-    clearTimer();
-    closePeer();
-    view.dispose();
+    if (stopped) return;
+    stop();
     onFail();
   };
 
@@ -194,7 +191,7 @@ export function startWebRTC({ connectionId, mount, onFail, onReady }) {
       const sdp = pc.localDescription ? pc.localDescription.sdp : '';
       const payload = await api(signalPath(connectionId), {
         method: 'POST',
-        body: { sdp },
+        body: { sdp, tunnel_id: tunnelId },
       });
       if (stopped || settled || !pc) return;
       const answer = parseAnswer(payload);

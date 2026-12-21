@@ -1740,30 +1740,50 @@ async fn webrtc_tunnel_close_removes_the_media_entry() {
     request
         .headers_mut()
         .insert("sec-websocket-protocol", "guacamole".parse().unwrap());
-    let (socket, _response) = connect_async(request).await.unwrap();
-    assert!(
-        registry.get(&id).is_some(),
-        "webrtc tunnel must register a media entry"
-    );
-
-    // Close the tunnel by dropping the socket; the server-side bridge ends and
-    // the tunnel cleanup removes the entry.
-    drop(socket);
-    let removed = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if registry.get(&id).is_none() {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut duplicate = url.as_str().into_client_request().unwrap();
+    for name in ["origin", "cookie", "sec-websocket-protocol"] {
+        duplicate
+            .headers_mut()
+            .insert(name, request.headers()[name].clone());
+    }
+    let (mut first, _) = connect_async(duplicate).await.unwrap();
+    let (mut second, _) = connect_async(request).await.unwrap();
+    let first_id = read_media_tunnel_id(&mut first).await;
+    let second_id = read_media_tunnel_id(&mut second).await;
+    assert_ne!(first_id, second_id);
+    let token = cookie.split_once('=').unwrap().1;
+    let key = |tunnel: &str| format!("{}:{id}{}:{tunnel}{token}", id.len(), tunnel.len());
+    let first_key = key(&first_id);
+    let second_key = key(&second_id);
+    assert!(registry.get(&first_key).is_some());
+    assert!(registry.get(&second_key).is_some());
+    drop(first);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while registry.get(&first_key).is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .unwrap_or(false);
-    assert!(
-        removed,
-        "tunnel close must remove the media entry from the registry"
-    );
+    .unwrap();
+    assert!(registry.get(&second_key).is_some());
+    drop(second);
     shutdown.cancel();
+}
+
+async fn read_media_tunnel_id<S>(socket: &mut S) -> String
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let message = tokio::time::timeout(Duration::from_secs(2), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let mut parser = guac_protocol::Parser::new();
+    parser.feed(message.to_text().unwrap().as_bytes()).unwrap();
+    let instruction = parser.next_instruction().unwrap();
+    assert_eq!(instruction.opcode, "");
+    instruction.args.into_iter().next().unwrap()
 }
 
 /// A do-nothing peer connection handler: the signaling test only needs the
@@ -1857,7 +1877,8 @@ async fn web_webrtc_signaling_answers_a_real_offer() {
         request
             .headers_mut()
             .insert("sec-websocket-protocol", "guacamole".parse().unwrap());
-        let (socket, _response) = connect_async(request).await.unwrap();
+        let (mut socket, _response) = connect_async(request).await.unwrap();
+        let tunnel_id = read_media_tunnel_id(&mut socket).await;
 
         let path = format!("/api/connections/{id}/webrtc");
         let signal = |body: Value| {
@@ -1875,7 +1896,8 @@ async fn web_webrtc_signaling_answers_a_real_offer() {
         // against the open tunnel. The handler parses before building any
         // peer connection, so nothing leaks; the body is the ApiError JSON
         // shape (`{"error": ...}`).
-        let (status, _, body) = signal(json!({"sdp": "not-a-real-sdp"})).await;
+        let (status, _, body) =
+            signal(json!({"sdp": "not-a-real-sdp", "tunnel_id": tunnel_id})).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "SDP 無效");
 
@@ -1900,7 +1922,7 @@ async fn web_webrtc_signaling_answers_a_real_offer() {
 
         // 200: the endpoint answers the offer — a non-empty SDP with a
         // video m-line, exactly the dispatch's criterion.
-        let (status, _, body) = signal(json!({"sdp": offer.sdp})).await;
+        let (status, _, body) = signal(json!({"sdp": offer.sdp, "tunnel_id": tunnel_id})).await;
         assert_eq!(status, StatusCode::OK);
         let answer = body["sdp"].as_str().unwrap();
         assert!(!answer.is_empty(), "answer SDP is empty");

@@ -133,26 +133,14 @@ pub async fn upgrade(
         .try_acquire_owned()
         .map_err(|_| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "連線數已達上限"))?;
 
-    // Phase 3 Stage 0d: a `?webrtc=1` session gets a daemon→web H.264 media
-    // channel. The sender rides the `BackendLink::Memory` triple into the
-    // daemon; the receiver is registered under the connection id and pumped
-    // into the `RtcSession` the signaling endpoint builds. The channel is
-    // created *before* the handshake so the signaling endpoint can always find
-    // the entry once the browser sees the WebSocket open (and so a failed
-    // handshake can drop it cleanly).
-    let mut media_tx = None;
-    let media_entry = if size.wants_webrtc() {
+    let (media_tx, media_rx) = if size.wants_webrtc() {
         let (tx, rx) = tokio::sync::mpsc::channel(crate::media::MEDIA_CHANNEL_CAPACITY);
-        media_tx = Some(tx);
-        let entry = app.media.get_or_create(&connection.id);
-        entry.attach_rx(rx);
-        tracing::info!("web tunnel requested WebRTC media for {}", connection.id);
-        Some(entry)
+        (Some(tx), Some(rx))
     } else {
-        None
+        (None, None)
     };
+    let owner = auth::token(&headers).unwrap_or_default().to_owned();
 
-    // `media_tx` is moved into `connect` (consumed by `open_stream`).
     let backend = match tokio::time::timeout(
         Duration::from_secs(15),
         connect(&app.backend, &connection, size, media_tx),
@@ -161,24 +149,17 @@ pub async fn upgrade(
     {
         Ok(Ok(backend)) => backend,
         Ok(Err(error)) => {
-            // Handshake failed: drop the media entry (and its receiver) so the
-            // daemon never sees a half-open media path.
-            if media_entry.is_some() {
-                let _ = app.media.remove(&connection.id);
-            }
             tracing::warn!("web tunnel handshake failed: {error}");
             return Err(ApiError::new(StatusCode::BAD_GATEWAY, "無法建立終端機連線"));
         }
         Err(_elapsed) => {
-            if media_entry.is_some() {
-                let _ = app.media.remove(&connection.id);
-            }
             return Err(ApiError::new(
                 StatusCode::GATEWAY_TIMEOUT,
                 "終端機服務握手逾時",
             ));
         }
     };
+    let tunnel_id = backend.2.clone();
     Ok(ws
         .protocols(["guacamole"])
         .read_buffer_size(8192)
@@ -204,11 +185,12 @@ pub async fn upgrade(
                 size.width,
                 size.height
             );
-            // Phase 3 Stage 0d: start the media pump for a `?webrtc=1`
-            // session. It waits for the signaling endpoint to build the
-            // RtcSession before forwarding, so access units that arrive early
-            // buffer in the bounded channel instead of being lost (the first
-            // one is the keyframe).
+            let media_key = media_key(&connection.id, &tunnel_id, &owner);
+            let media_entry = media_rx.map(|rx| {
+                let entry = app.media.get_or_create(&media_key);
+                entry.attach_rx(rx);
+                entry
+            });
             let pump = media_entry
                 .as_ref()
                 .map(|entry| crate::media::spawn_media_pump(Arc::clone(entry)));
@@ -220,7 +202,7 @@ pub async fn upgrade(
             // makes the daemon's next `send_media` report `Closed`, stopping
             // H.264 encoding and releasing the ICE/DTLS/UDP resources.
             if let Some(entry) = &media_entry {
-                let _ = app.media.remove(&connection.id);
+                let _ = app.media.remove(&media_key);
                 entry.shutdown().await;
                 if let Some(pump) = pump {
                     // Bound the wait: the pump exits on the cancel signal, but
@@ -276,9 +258,14 @@ pub async fn webrtc_signal(
     // Signaling without an open tunnel is rejected rather than creating an
     // entry that no tunnel-close would ever clean up (AGENTS.md lifecycle),
     // which also bounds RtcSession (UDP/ICE/DTLS) creation to active tunnels.
+    let key = media_key(
+        &id,
+        body.tunnel_id.as_deref().unwrap_or_default(),
+        auth::token(&headers).unwrap_or_default(),
+    );
     let entry = app
         .media
-        .get(&id)
+        .get(&key)
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "請先以 webrtc 模式開啟終端機連線"))?;
     // Pilot: no renegotiation. A second offer while a session exists is
     // rejected instead of leaking the first peer connection.
@@ -299,10 +286,14 @@ pub async fn webrtc_signal(
                 ApiError::new(StatusCode::BAD_GATEWAY, "WebRTC 工作階段建立失敗")
             })?,
     );
-    let answer = rtc.answer(offer).await.map_err(|e| {
-        tracing::warn!("webrtc signal: answer failed: {e}");
-        ApiError::new(StatusCode::BAD_GATEWAY, "WebRTC 協商失敗")
-    })?;
+    let answer = match rtc.answer(offer).await {
+        Ok(answer) => answer,
+        Err(e) => {
+            let _ = rtc.close().await;
+            tracing::warn!("webrtc signal: answer failed: {e}");
+            return Err(ApiError::new(StatusCode::BAD_GATEWAY, "WebRTC 協商失敗"));
+        }
+    };
     tracing::info!(
         "webrtc answer candidates: host={} srflx={} relay={}",
         answer.sdp.contains("typ host"),
@@ -323,6 +314,16 @@ pub async fn webrtc_signal(
 #[serde(deny_unknown_fields)]
 pub struct SignalRequest {
     sdp: String,
+    tunnel_id: Option<String>,
+}
+
+fn media_key(connection: &str, tunnel: &str, owner: &str) -> String {
+    // Prefix each variable-width part so it cannot collide at a delimiter.
+    format!(
+        "{}:{connection}{}:{tunnel}{owner}",
+        connection.len(),
+        tunnel.len()
+    )
 }
 
 type Backend = (

@@ -1,6 +1,7 @@
 use crate::Rect;
 use base64::Engine;
 use guac_protocol::{BinaryFrame, Instruction, Mime};
+use std::time::{Duration, Instant};
 
 /// Maximum decoded bytes per `blob` instruction. Must be a multiple of 3 so each
 /// chunk base64-encodes without padding: our client concatenates the chunks.
@@ -91,16 +92,76 @@ pub enum FlushItem {
     Frame(BinaryFrame),
 }
 
+/// Image encoding work in a classic Guacamole text flush. Control instructions
+/// are not counted; raw codec bytes exclude base64 and protocol framing.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FlushMetrics {
+    pub encoded_pixels: u64,
+    pub encoded_bytes: usize,
+    pub png_bands: usize,
+    pub jpeg_bands: usize,
+    /// Elapsed time in the synchronous encoders, including pixel gathering,
+    /// but excluding MIME selection, base64 and transport. Not OS CPU time.
+    pub codec_elapsed: Duration,
+}
+
+/// A second image has framing and decoder overhead, so split only when
+/// discarding at least this much area and at least half the original band.
+const SPLIT_MIN_SAVED_PIXELS: u32 = 4096;
+/// Preserve the old row-run count plus at most this many extra images per flush.
+const MAX_BAND_SPLITS: usize = 8;
+
+/// At most two sorted, disjoint spans; empty spans are represented by `(0, 0)`.
+/// A third island falls back to the union rather than allocating more spans.
+#[derive(Clone, Copy, Default)]
+struct DirtyRow {
+    left: (u32, u32),
+    right: (u32, u32),
+}
+
+impl DirtyRow {
+    fn is_empty(&self) -> bool {
+        self.left.1 == 0
+    }
+
+    fn bounds(&self) -> (u32, u32) {
+        (self.left.0, self.left.1.max(self.right.1))
+    }
+
+    fn add(&mut self, (a, b): (u32, u32)) {
+        let (l0, l1) = self.left;
+        let (r0, r1) = self.right;
+        if self.is_empty() {
+            self.left = (a, b);
+        } else if r1 == 0 {
+            if b < l0 {
+                self.right = self.left;
+                self.left = (a, b);
+            } else if a > l1 {
+                self.right = (a, b);
+            } else {
+                self.left = (a.min(l0), b.max(l1));
+            }
+        } else if a <= l1 && b >= l0 && b < r0 {
+            self.left = (a.min(l0), b.max(l1));
+        } else if a <= r1 && b >= r0 && a > l1 {
+            self.right = (a.min(r0), b.max(r1));
+        } else {
+            self.left = (a.min(l0), b.max(r1));
+            self.right = (0, 0);
+        }
+    }
+}
+
 /// A single opaque layer (layer 0) backed by an RGBA framebuffer.
 ///
 /// Drawing marks pixels dirty; `flush` turns the dirty area into `size`/`img`/`blob`/`end`
-/// instructions. Dirty tracking is per pixel row (x-span), merged into horizontal bands.
+/// instructions. Dirty spans are tracked per pixel row and merged into horizontal bands.
 pub struct Display {
     w: u32,
     h: u32,
     fb: Vec<u8>,
-    /// Per pixel row: dirty x-span `[x0, x1)`.
-    spans: Vec<Option<(u32, u32)>>,
+    spans: Vec<DirtyRow>,
     /// Recorded intra-framebuffer moves awaiting a flush (see [`CopyOp`]).
     /// Every entry already passed the call-time safety gate in
     /// [`Display::copy_rect`]; a flush replays them as-is, before the `img`
@@ -123,7 +184,7 @@ impl Display {
             w,
             h,
             fb: vec![0; (w as usize) * (h as usize) * 4],
-            spans: vec![None; h as usize],
+            spans: vec![DirtyRow::default(); h as usize],
             copies: vec![],
             size_dirty: true,
             next_stream: 0,
@@ -178,7 +239,7 @@ impl Display {
         self.fb = nf;
         self.w = w;
         self.h = h;
-        self.spans = vec![None; h as usize];
+        self.spans = vec![DirtyRow::default(); h as usize];
         // A resize re-encodes the whole framebuffer, so any pending copy is
         // moot (and would reference stale geometry): drop it.
         self.copies.clear();
@@ -193,11 +254,7 @@ impl Display {
         }
         let (x0, x1) = (r.x as u32, r.x as u32 + r.w);
         for y in r.y as u32..r.y as u32 + r.h {
-            let s = &mut self.spans[y as usize];
-            *s = Some(match *s {
-                Some((a, b)) => (a.min(x0), b.max(x1)),
-                None => (x0, x1),
-            });
+            self.spans[y as usize].add((x0, x1));
         }
     }
 
@@ -362,9 +419,12 @@ impl Display {
     fn rect_dirty(&self, r: &Rect) -> bool {
         let y0 = r.y.max(0) as u32;
         let y1 = r.bottom().min(self.h as i64) as u32;
-        (y0..y1).any(|y| match &self.spans[y as usize] {
-            Some((a, b)) => (*a as i64) < r.right() && (r.x as i64) < (*b as i64),
-            None => false,
+        (y0..y1).any(|y| {
+            let row = self.spans[y as usize];
+            // Keep the conservative pre-split copy gate: fallback bands
+            // can still encode the union including the gap in this row.
+            let (a, b) = row.bounds();
+            !row.is_empty() && (a as i64) < r.right() && (r.x as i64) < (b as i64)
         })
     }
 
@@ -381,31 +441,66 @@ impl Display {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.size_dirty || !self.copies.is_empty() || self.spans.iter().any(Option::is_some)
+        self.size_dirty || !self.copies.is_empty() || self.spans.iter().any(|row| !row.is_empty())
     }
 
-    /// Dirty bands: consecutive dirty pixel rows merged, x-range = union of their spans.
+    /// Merge consecutive dirty rows. When a common horizontal gap saves
+    /// enough pixels, emit the two sides as separate bands instead.
     pub fn dirty_bands(&self) -> Vec<Rect> {
-        let mut out: Vec<Rect> = vec![];
-        let mut cur: Option<(u32, u32, u32, u32)> = None; // y0, y1, x0, x1
-        for (y, s) in self.spans.iter().enumerate() {
-            let y = y as u32;
-            match (s, cur) {
-                (Some((a, b)), Some((y0, _, x0, x1))) => {
-                    cur = Some((y0, y + 1, x0.min(*a), x1.max(*b)))
-                }
-                (Some((a, b)), None) => cur = Some((y, y + 1, *a, *b)),
-                (None, Some((y0, y1, x0, x1))) => {
-                    out.push(Rect::new(x0 as i32, y0 as i32, x1 - x0, y1 - y0));
-                    cur = None;
-                }
-                (None, None) => {}
+        let mut out = vec![];
+        let mut splits = 0;
+        let mut y = 0;
+        while y < self.spans.len() {
+            if self.spans[y].is_empty() {
+                y += 1;
+                continue;
             }
-        }
-        if let Some((y0, y1, x0, x1)) = cur {
-            out.push(Rect::new(x0 as i32, y0 as i32, x1 - x0, y1 - y0));
+            let start = y;
+            let (mut x0, mut x1) = self.spans[y].bounds();
+            let mut split_at = None;
+            while let Some(row) = self.spans.get(y).filter(|row| !row.is_empty()) {
+                let (a, b) = row.bounds();
+                x0 = x0.min(a);
+                x1 = x1.max(b);
+                // Try at most one separator per run. If a dirty span on a
+                // later row straddles it, emit the original union instead.
+                if splits < MAX_BAND_SPLITS && split_at.is_none() && row.right.1 != 0 {
+                    split_at = Some(u32::midpoint(row.left.1, row.right.0));
+                }
+                y += 1;
+            }
+            let merged = Rect::new(x0 as i32, start as i32, x1 - x0, (y - start) as u32);
+            if let Some([left, right]) = split_at.and_then(|x| self.split_band(start, y, x)) {
+                let saved = merged.w * merged.h - left.w * left.h - right.w * right.h;
+                if saved >= SPLIT_MIN_SAVED_PIXELS && saved * 2 >= merged.w * merged.h {
+                    out.extend([left, right]);
+                    splits += 1;
+                    continue;
+                }
+            }
+            out.push(merged);
         }
         out
+    }
+
+    fn split_band(&self, start: usize, end: usize, x: u32) -> Option<[Rect; 2]> {
+        let mut sides = [Rect::new(0, 0, 0, 0); 2];
+        for (i, row) in self.spans[start..end].iter().enumerate() {
+            for (a, b) in [row.left, row.right] {
+                if b == 0 {
+                    continue;
+                }
+                let side = if b <= x {
+                    &mut sides[0]
+                } else if a >= x {
+                    &mut sides[1]
+                } else {
+                    return None;
+                };
+                *side = side.union(&Rect::new(a as i32, (start + i) as i32, b - a, 1));
+            }
+        }
+        Some(sides)
     }
 
     fn encode_png(&self, r: Rect) -> Vec<u8> {
@@ -484,7 +579,17 @@ impl Display {
     /// Emit instructions for everything dirty, then clear dirty state.
     /// Returns an empty vec when nothing changed.
     pub fn flush(&mut self) -> Vec<Instruction> {
+        self.flush_text::<false>().0
+    }
+
+    /// The same output as [`Self::flush`], with opt-in image encoding metrics.
+    pub fn flush_measured(&mut self) -> (Vec<Instruction>, FlushMetrics) {
+        self.flush_text::<true>()
+    }
+
+    fn flush_text<const MEASURE: bool>(&mut self) -> (Vec<Instruction>, FlushMetrics) {
         let mut out = vec![];
+        let mut metrics = FlushMetrics::default();
         let (kept, bands) = self.take_copies();
         // Replayed moves go out first: their sources are pixels the client
         // provably still has (untouched since the last flush), so the bands
@@ -516,11 +621,20 @@ impl Display {
             // Adaptive encoding: large colourful bands (photos/video) go lossy
             // JPEG for a big bitrate/CPU win; small or low-saturation bands
             // (text, line art) stay lossless PNG so glyphs remain sharp.
-            let (mimetype, data) = if self.prefers_jpeg(band) {
+            let jpeg = self.prefers_jpeg(band);
+            let start = MEASURE.then(Instant::now);
+            let (mimetype, data) = if jpeg {
                 (MIME_JPEG, self.encode_jpeg(band))
             } else {
                 (MIME_PNG, self.encode_png(band))
             };
+            if let Some(start) = start {
+                metrics.codec_elapsed += start.elapsed();
+                metrics.encoded_pixels += u64::from(band.w) * u64::from(band.h);
+                metrics.encoded_bytes += data.len();
+                metrics.png_bands += usize::from(!jpeg);
+                metrics.jpeg_bands += usize::from(jpeg);
+            }
             let id = self.next_stream.to_string();
             self.next_stream = (self.next_stream + 1) % 0x7FFF_FFFF;
             out.push(Instruction::new(
@@ -545,8 +659,8 @@ impl Display {
             }
             out.push(Instruction::new("end", [id]));
         }
-        self.spans.fill(None);
-        out
+        self.spans.fill(DirtyRow::default());
+        (out, metrics)
     }
 
     /// Emit binary frames for everything dirty, then clear dirty state.
@@ -591,7 +705,7 @@ impl Display {
                 data,
             }));
         }
-        self.spans.fill(None);
+        self.spans.fill(DirtyRow::default());
         out
     }
 }

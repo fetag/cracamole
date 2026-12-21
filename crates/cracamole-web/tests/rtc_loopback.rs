@@ -291,7 +291,11 @@ fn luma_psnr(reference_rgba: &[u8], decoded: &(Vec<u8>, usize)) -> f64 {
 /// carry a video m-line: that is the Stage 0d dispatch's "valid offer →
 /// non-empty `m=video` answer" criterion, checked here at the [`RtcSession`]
 /// level (the signaling endpoint's HTTP 200 path runs this same code).
-async fn negotiate_connection(session: &RtcSession, offerer: &mut Offerer) -> Result<(), String> {
+async fn negotiate_connection(
+    session: &RtcSession,
+    offerer: &mut Offerer,
+    before_answer_applied: impl AsyncFnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let offer = offerer
         .pc
         .create_offer(None)
@@ -322,6 +326,7 @@ async fn negotiate_connection(session: &RtcSession, offerer: &mut Offerer) -> Re
         answer.sdp.contains("m=video"),
         "answer SDP lacks a video m-line"
     );
+    before_answer_applied().await?;
     offerer
         .pc
         .set_remote_description(answer)
@@ -416,7 +421,7 @@ async fn decode_and_verify(offerer: &mut Offerer, source_frames: &[Vec<u8>]) -> 
 /// Negotiates the connection, streams the frames directly through the session,
 /// decodes what came back and runs the assertions.
 async fn negotiate_and_stream(session: &RtcSession, offerer: &mut Offerer) -> Result<(), String> {
-    negotiate_connection(session, offerer).await?;
+    negotiate_connection(session, offerer, async || Ok(())).await?;
 
     // -- encode and send: keyframe first, then deltas, paced at ~30 fps.
     let mut encoder =
@@ -512,10 +517,15 @@ async fn media_channel_feeds_the_session_and_decodes() {
         // The signaling path: negotiate, then store the session so the pump
         // wakes and starts forwarding the buffered keyframe first.
         let outcome = async {
-            negotiate_connection(&session, &mut offerer).await?;
-            entry
-                .store_rtc(Arc::clone(&session))
-                .map_err(|_| "store_rtc rejected a second session".to_owned())?;
+            negotiate_connection(&session, &mut offerer, async || {
+                entry
+                    .store_rtc(Arc::clone(&session))
+                    .map_err(|_| "store_rtc rejected a second session".to_owned())?;
+                // Reproduce browser answer delivery delay with media already queued.
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                Ok(())
+            })
+            .await?;
             // The streamer must complete: a send_media failure here would mean
             // the channel died mid-stream (a pump bug).
             let source_frames = streamer

@@ -298,6 +298,7 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
     }
     webrtc = startWebRTC({
       connectionId: connection.id,
+      tunnelId: tunnel.uuid,
       mount,
       onReady: video => {
         if (disposed || state !== 'connected') {

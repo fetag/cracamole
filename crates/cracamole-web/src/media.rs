@@ -5,8 +5,8 @@
 //! the `BackendLink::Memory` triple. This module owns the *web* half of that
 //! channel and the session that consumes it:
 //!
-//! * [`MediaRegistry`] maps a connection id to its [`MediaEntry`] (pilot: one
-//!   session per connection, the same assumption the tunnel makes).
+//! * [`MediaRegistry`] maps a tunnel scoped to its saved connection and authenticated owner
+//!   to a separate [`MediaEntry`].
 //! * [`MediaEntry`] holds the channel receiver and the [`RtcSession`] that the
 //!   signaling endpoint builds once the peer's offer arrives.
 //! * [`spawn_media_pump`] moves access units from the receiver into the
@@ -19,7 +19,7 @@
 //! `send_media` reports `SessionError::Closed` and H.264 encoding stops.
 //!
 //! The pump deliberately does **not** consume frames until the `RtcSession`
-//! exists: the first access unit is the keyframe the receiver needs to decode
+//! is connected: the first access unit is the keyframe the receiver needs to decode
 //! anything, so dropping pre-signaling frames would corrupt the whole stream.
 //! Until then frames accumulate in the bounded channel, which applies natural
 //! backpressure to the daemon instead of losing data.
@@ -99,14 +99,14 @@ impl MediaEntry {
     /// built.
     pub fn store_rtc(&self, rtc: Arc<RtcSession>) -> Result<(), &'static str> {
         let mut slot = self.rtc.lock().unwrap_or_else(|p| p.into_inner());
-        if slot.is_some() {
+        if slot.is_some() || self.closed.is_cancelled() {
             return Err("a WebRTC session is already active for this entry");
         }
         *slot = Some(rtc);
         drop(slot);
-        // watch::send stores unconditionally; the pump's wait_for observes it
+        // watch::send_replace stores unconditionally; the pump's wait_for observes it
         // whether it is waiting now or subscribes later.
-        let _ = self.rtc_ready.send(true);
+        self.rtc_ready.send_replace(true);
         Ok(())
     }
 
@@ -124,14 +124,15 @@ impl MediaEntry {
     /// (releasing ICE/DTLS/UDP), drop the receiver (so the daemon's
     /// `send_media` reports `Closed`) and cancel the pump.
     ///
-    /// Ordering matters: the peer connection is closed *before* the close
-    /// signal fires, so a caller that waits on [`MediaEntry::closed_token`]
-    /// knows `RtcSession::close` has already run.
     pub async fn shutdown(&self) {
         // Take the session out from under the lock first: the guard must not
         // be held across the `close().await` (a `std::sync::MutexGuard` is not
         // `Send`, which would make the tunnel teardown future non-Send).
-        let rtc = self.rtc.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let rtc = {
+            let mut slot = self.rtc.lock().unwrap_or_else(|p| p.into_inner());
+            self.closed.cancel();
+            slot.take()
+        };
         if let Some(rtc) = rtc {
             match rtc.close().await {
                 Ok(()) => tracing::debug!("media entry: peer connection closed"),
@@ -141,13 +142,10 @@ impl MediaEntry {
         // Drop the receiver if the pump has not taken it yet; if it has, the
         // pump drops it when it exits on the cancel signal below.
         self.rx.lock().unwrap_or_else(|p| p.into_inner()).take();
-        self.closed.cancel();
     }
 }
 
-/// Connection-id → [`MediaEntry`] map shared by the tunnel and the signaling
-/// endpoint. Both address the same entry through the connection id in the URL
-/// path, which is the pilot's single-session key.
+/// Tunnel-scoped media entries shared by the bridge and signaling endpoint.
 #[derive(Default)]
 pub struct MediaRegistry {
     entries: Mutex<HashMap<String, Arc<MediaEntry>>>,
@@ -211,6 +209,16 @@ pub fn spawn_media_pump(entry: Arc<MediaEntry>) -> tokio::task::JoinHandle<()> {
                 _ = closed.cancelled() => return,
             }
         };
+        // The answer is not proof that the peer can receive RTP. Keep the
+        // initial IDR queued until the transport can actually carry it.
+        tokio::select! {
+            _ = closed.cancelled() => return,
+            ready = tokio::time::timeout(std::time::Duration::from_secs(8), rtc.wait_connected()) => {
+                if !matches!(ready, Ok(Ok(()))) {
+                    return;
+                }
+            }
+        }
         // Forward access units until the daemon stops sending, the tunnel
         // closes, or the peer connection dies.
         loop {

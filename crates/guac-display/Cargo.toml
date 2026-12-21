@@ -12,3 +12,7 @@ base64 = "0.23"
 
 [dev-dependencies]
 guac-testkit = { path = "../guac-testkit" }
+
+[[bench]]
+name = "classic_display"
+harness = false
