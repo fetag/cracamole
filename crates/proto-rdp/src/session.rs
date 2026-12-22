@@ -669,7 +669,13 @@ fn operations_for(event: InputEvent, buttons: &mut u32, shift_down: bool) -> Vec
             *buttons = mask;
             ops
         }
-        InputEvent::Resize { .. } | InputEvent::Clipboard(_) => vec![],
+        // VNC transport scaling is meaningless here; ignored like the other
+        // non-input events (a client that never opted in never sends it).
+        InputEvent::Resize { .. }
+        | InputEvent::Clipboard(_)
+        | InputEvent::Scale { .. }
+        | InputEvent::Geometry { .. }
+        | InputEvent::Bandwidth { .. } => vec![],
     }
 }
 

@@ -298,3 +298,27 @@ test('pointer events go out as fitted desktop coordinates (single conversion)', 
   enlarged.mice[0].onmousemove({ x: 900, y: 540 });
   assert.deepEqual(enlarged.mouse.at(-1), { x: 300, y: 180, applyDisplayScale: false });
 });
+
+test('VNC opts the tunnel into transport scaling; RDP and terminals do not', async () => {
+  // The `vscale=1` query parameter announces the transport-scale capability in
+  // the handshake (tunnel.rs), so the daemon-side VNC plugin honours mid-session
+  // `vscale` control instructions. It is VNC-only: RDP and the terminals never
+  // see it, and the browser-side default quality is auto (transport-scale.js).
+  const vnc = installGlobals(1920, 1080);
+  const vncSession = await startSession(vnc, 'vnc');
+  assert.match(vnc.connectParams, /binary=1/, 'the binary frame channel is still requested');
+  assert.match(vnc.connectParams, /vscale=1/, 'VNC announces the transport-scale capability');
+  assert.equal(vncSession.getTransportQuality(), 'auto', 'auto is the default transport quality');
+
+  const rdp = installGlobals(1920, 1080);
+  const rdpSession = await startSession(rdp, 'rdp');
+  assert.doesNotMatch(rdp.connectParams, /vscale/, 'RDP never announces vscale');
+  assert.equal(rdpSession.getTransportQuality(), null, 'RDP has no transport quality');
+  assert.equal(rdpSession.setTransportQuality('1440p'), false, 'RDP rejects the mode');
+
+  const ssh = installGlobals(800, 600);
+  const sshSession = await startSession(ssh, 'ssh');
+  assert.doesNotMatch(ssh.connectParams, /vscale/, 'terminals never announce vscale');
+  assert.equal(sshSession.getTransportQuality(), null);
+  assert.equal(sshSession.setTransportQuality('native'), false, 'terminals reject the mode');
+});

@@ -8,10 +8,12 @@
 
 mod args;
 pub mod auth;
+pub mod bandwidth;
 pub mod decode;
 pub mod format;
 pub mod handshake;
 pub mod messages;
+pub mod scale;
 pub mod screen;
 pub mod session;
 pub mod settings;

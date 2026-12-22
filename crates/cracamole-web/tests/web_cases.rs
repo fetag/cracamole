@@ -963,6 +963,8 @@ impl ProtocolPlugin for CapsSpy {
                     [
                         format!("webrtc={}", caps.webrtc),
                         format!("binary={}", caps.binary_frames),
+                        format!("vscale={}", caps.vscale),
+                        format!("bwcap={}", caps.bwcap),
                         format!("media={}", ctx.tx.has_media()),
                     ],
                 ))
@@ -994,12 +996,83 @@ impl ProtocolPlugin for VncCapsSpy {
                     [
                         format!("webrtc={}", caps.webrtc),
                         format!("binary={}", caps.binary_frames),
+                        format!("vscale={}", caps.vscale),
+                        format!("bwcap={}", caps.bwcap),
                         format!("media={}", ctx.tx.has_media()),
                     ],
                 ))
                 .await?;
             ctx.tx.sync().await?;
             while let Some(_event) = ctx.events.recv().await {}
+            Ok(())
+        })
+    }
+}
+
+/// A VNC plugin for the web-tunnel bandwidth-cap tests: reports the
+/// negotiated capabilities, then streams `size` → one binary frame → `sync`
+/// in that order (the binary frame only for a client that announced the
+/// channel, so a text-only session gets the same control flow without it).
+/// Every input/control event that arrives — a `bwcap` toggle, a key, a
+/// mouse move — is echoed back as a `log` instruction, so the test observes
+/// exactly what the daemon did with it. When the session is torn down (the
+/// client's `disconnect` or a closed socket) the event loop ends and the
+/// plugin signals `done`, proving the cancellation reached the backend.
+struct VncFlowSpy {
+    done: tokio::sync::mpsc::UnboundedSender<String>,
+}
+impl ProtocolPlugin for VncFlowSpy {
+    fn name(&self) -> &'static str {
+        "vnc"
+    }
+    fn arg_names(&self) -> &'static [&'static str] {
+        &["hostname", "port"]
+    }
+    fn run(&self, mut ctx: SessionCtx, _params: Params) -> BoxFuture<Result<(), SessionError>> {
+        let done = self.done.clone();
+        Box::pin(async move {
+            let caps = ctx.tx.caps();
+            ctx.tx
+                .send(Instruction::new(
+                    "log",
+                    [
+                        format!("webrtc={}", caps.webrtc),
+                        format!("binary={}", caps.binary_frames),
+                        format!("vscale={}", caps.vscale),
+                        format!("bwcap={}", caps.bwcap),
+                        format!("media={}", ctx.tx.has_media()),
+                    ],
+                ))
+                .await?;
+            ctx.tx
+                .send(Instruction::new("size", ["0", "320", "160"]))
+                .await?;
+            if caps.binary_frames {
+                // A PNG signature plus filler: one binary frame, small
+                // enough to clear any shaped window without waiting.
+                let mut data = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+                data.extend(std::iter::repeat_n(0xABu8, 64));
+                ctx.tx
+                    .send_frame(BinaryFrame {
+                        stream: 0,
+                        x: 0,
+                        y: 0,
+                        mime: Mime::Png,
+                        data,
+                    })
+                    .await?;
+            }
+            ctx.tx.sync().await?;
+            while let Some(event) = ctx.events.recv().await {
+                let label = match event {
+                    InputEvent::Bandwidth { enabled } => format!("bandwidth={enabled}"),
+                    InputEvent::Key { keysym, pressed } => format!("key={keysym}:{pressed}"),
+                    InputEvent::Mouse { x, y, mask } => format!("mouse={x},{y},{mask}"),
+                    _ => "other".to_string(),
+                };
+                ctx.tx.send(Instruction::new("log", [label])).await?;
+            }
+            let _ = done.send("closed".to_string());
             Ok(())
         })
     }
@@ -1373,7 +1446,16 @@ async fn web_tunnel_webrtc_capability_reaches_the_daemon() {
             }
         }
     }
-    assert_eq!(log.unwrap(), ["webrtc=true", "binary=false", "media=false"]);
+    assert_eq!(
+        log.unwrap(),
+        [
+            "webrtc=true",
+            "binary=false",
+            "vscale=false",
+            "bwcap=false",
+            "media=false"
+        ]
+    );
     shutdown.cancel();
 }
 
@@ -1561,8 +1643,555 @@ async fn web_tunnel_vnc_webrtc_opt_in_is_gated_to_classic() {
     // from the query) stayed off independently.
     assert_eq!(
         log.unwrap(),
-        ["webrtc=false", "binary=false", "media=false"]
+        [
+            "webrtc=false",
+            "binary=false",
+            "vscale=false",
+            "bwcap=false",
+            "media=false"
+        ]
     );
+    shutdown.cancel();
+}
+
+/// The WebSocket stream a flow-tunnel test client holds (the `ws://`
+/// connect yields a plain TCP stream under tokio-tungstenite's own
+/// `MaybeTlsStream` wrapper, which is the tokio-native one — not the
+/// std-`Read`/`Write` `tungstenite::stream::MaybeTlsStream`).
+type FlowSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// One unit observed on the browser side of a flow tunnel, in stream
+/// order: a text instruction, a binary image frame or the closing frame.
+/// (`FlowReader::next` panics on an unexpected end of stream, so there is
+/// no separate EOF unit.)
+#[derive(Debug)]
+enum FlowUnit {
+    Text(Instruction),
+    Binary(BinaryFrame),
+    Close(u16),
+}
+
+/// Parse the browser side of one flow tunnel: text instructions and binary
+/// frames in stream order, each read bounded like the existing tunnel
+/// tests. A text message may carry several completed instructions; a
+/// binary message is exactly one frame.
+struct FlowReader {
+    socket: FlowSocket,
+    parser: Parser,
+}
+impl FlowReader {
+    fn new(socket: FlowSocket) -> Self {
+        Self {
+            socket,
+            parser: Parser::new(),
+        }
+    }
+
+    /// The units carried by the next WebSocket message.
+    async fn next(&mut self) -> Vec<FlowUnit> {
+        let message = tokio::time::timeout(Duration::from_secs(2), self.socket.next())
+            .await
+            .expect("flow reader: timed out waiting for the tunnel")
+            .expect("flow reader: stream ended without a close frame")
+            .expect("flow reader: socket error");
+        match message {
+            Message::Binary(payload) => {
+                vec![FlowUnit::Binary(BinaryFrame::decode(&payload).unwrap())]
+            }
+            Message::Text(text) => {
+                self.parser.feed(text.as_bytes()).unwrap();
+                let mut units = Vec::new();
+                while let Some(instruction) = self.parser.next_instruction() {
+                    units.push(FlowUnit::Text(instruction));
+                }
+                units
+            }
+            Message::Close(frame) => {
+                vec![FlowUnit::Close(
+                    frame.map(|f| u16::from(f.code)).unwrap_or(1000),
+                )]
+            }
+            // The server never pings/pongs or sends raw frames in these
+            // flows; tungstenite answers pings itself. None carries a test
+            // unit.
+            Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Vec::new(),
+        }
+    }
+}
+
+/// Open one authenticated web tunnel WebSocket with the given query.
+async fn open_flow_tunnel(cookie: &str, web: SocketAddr, id: &str, query: &str) -> FlowSocket {
+    let url = format!("ws://{web}/api/connections/{id}/tunnel?{query}");
+    let mut request = url.as_str().into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("origin", format!("http://{web}").parse().unwrap());
+    request
+        .headers_mut()
+        .insert("cookie", cookie.parse().unwrap());
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", "guacamole".parse().unwrap());
+    let (socket, _response) = connect_async(request).await.unwrap();
+    socket
+}
+
+/// Encode one browser control instruction as a WebSocket text message.
+fn flow_text(ins: Instruction) -> Message {
+    Message::Text(String::from_utf8(ins.encode()).unwrap().into())
+}
+
+/// Read until the daemon's caps `log` arrives and assert its arguments.
+async fn assert_flow_caps(reader: &mut FlowReader, expected: [&str; 5]) {
+    loop {
+        for unit in reader.next().await {
+            match unit {
+                FlowUnit::Text(i) if i.opcode == "log" => {
+                    assert_eq!(i.args, expected);
+                    return;
+                }
+                FlowUnit::Text(_) => {}
+                other => panic!("unexpected unit before the caps log: {other:?}"),
+            }
+        }
+    }
+}
+
+/// Tear one flow tunnel down cleanly: the browser sends `disconnect`, the
+/// bridge forwards it and closes with 1000; any trailing control text still
+/// in flight is tolerated.
+async fn close_flow(reader: &mut FlowReader) {
+    reader
+        .socket
+        .send(flow_text(Instruction::new(
+            "disconnect",
+            Vec::<String>::new(),
+        )))
+        .await
+        .unwrap();
+    loop {
+        for unit in reader.next().await {
+            if let FlowUnit::Close(code) = unit {
+                assert_eq!(code, 1000, "a clean disconnect closes with 1000");
+                return;
+            }
+        }
+    }
+}
+
+/// Send one browser control instruction, then collect the daemon's `log`
+/// echoes until the one labelled `want` arrives. The invalid-token cases
+/// send a follow-up valid control so the wait stays bounded and positive:
+/// a log that should NOT exist would appear before `want` and fail the
+/// caller's equality check.
+async fn expect_log(reader: &mut FlowReader, want: &str) -> Vec<String> {
+    let mut logs = Vec::new();
+    loop {
+        for unit in reader.next().await {
+            if let FlowUnit::Text(i) = unit {
+                if i.opcode == "log" {
+                    let label = i.args.first().cloned().unwrap_or_default();
+                    logs.push(label.clone());
+                    if label == want {
+                        return logs;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The bandwidth-cap capability is negotiated only when the browser
+/// selected BOTH the binary image channel AND VNC: `?bwcap=1` alone (text
+/// channel) and `?binary=1` alone stay unadvertised, and an SSH connection
+/// carrying both flags never sees the instruction either. The handshake
+/// gate and the gateway's egress shaper enforce the exact same condition.
+#[tokio::test]
+async fn web_tunnel_vnc_bwcap_negotiation_requires_the_binary_channel() {
+    let dir = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = backend.local_addr().unwrap();
+    let (done_tx, _done_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(guacd::serve(
+        backend,
+        Arc::new(
+            guacd::Registry::new()
+                .with(VncFlowSpy { done: done_tx })
+                .with(CapsSpy),
+        ),
+        guacd::ServerConfig::default(),
+        shutdown.clone(),
+    ));
+    let service = app(dir.path(), address, shutdown.clone()).await;
+    let cookie = login(&service).await;
+    let (_, _, vnc) = call(
+        &service,
+        "POST",
+        "/api/connections",
+        Some(json!({
+            "name": "Mac mini",
+            "protocol": "vnc",
+            "params": {"hostname": "mac.local", "port": "5900"}
+        })),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    let (_, _, ssh) = call(
+        &service,
+        "POST",
+        "/api/connections",
+        Some(draft()),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web = listener.local_addr().unwrap();
+    let serving = service.clone();
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            serving.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { stop.cancelled().await })
+        .await
+        .unwrap();
+    });
+    let vnc_id = vnc["id"].as_str().unwrap();
+    let ssh_id = ssh["id"].as_str().unwrap();
+
+    // VNC + binary + bwcap: the capability is advertised.
+    let mut reader = FlowReader::new(
+        open_flow_tunnel(
+            &cookie,
+            web,
+            vnc_id,
+            "binary=1&bwcap=1&width=320&height=160",
+        )
+        .await,
+    );
+    assert_flow_caps(
+        &mut reader,
+        [
+            "webrtc=false",
+            "binary=true",
+            "vscale=false",
+            "bwcap=true",
+            "media=false",
+        ],
+    )
+    .await;
+    close_flow(&mut reader).await;
+
+    // VNC + bwcap but the text channel: NOT advertised — the reserved
+    // unshaped text path cannot receive a valid toggle.
+    let mut reader = FlowReader::new(
+        open_flow_tunnel(&cookie, web, vnc_id, "bwcap=1&width=320&height=160").await,
+    );
+    assert_flow_caps(
+        &mut reader,
+        [
+            "webrtc=false",
+            "binary=false",
+            "vscale=false",
+            "bwcap=false",
+            "media=false",
+        ],
+    )
+    .await;
+    close_flow(&mut reader).await;
+
+    // VNC + binary but no bwcap: unadvertised.
+    let mut reader = FlowReader::new(
+        open_flow_tunnel(&cookie, web, vnc_id, "binary=1&width=320&height=160").await,
+    );
+    assert_flow_caps(
+        &mut reader,
+        [
+            "webrtc=false",
+            "binary=true",
+            "vscale=false",
+            "bwcap=false",
+            "media=false",
+        ],
+    )
+    .await;
+    close_flow(&mut reader).await;
+
+    // SSH carrying both flags: the VNC-only gate holds — no instruction,
+    // so an SSH session can never shape or receive a toggle.
+    let mut reader = FlowReader::new(
+        open_flow_tunnel(
+            &cookie,
+            web,
+            ssh_id,
+            "binary=1&bwcap=1&width=320&height=160",
+        )
+        .await,
+    );
+    assert_flow_caps(
+        &mut reader,
+        [
+            "webrtc=false",
+            "binary=true",
+            "vscale=false",
+            "bwcap=false",
+            "media=false",
+        ],
+    )
+    .await;
+    close_flow(&mut reader).await;
+
+    shutdown.cancel();
+}
+
+/// The bandwidth-cap binary tunnel end to end: the image arrives as one
+/// WebSocket binary frame in `size` → frame → `sync` order, the `bwcap`
+/// toggles reach the daemon (and an invalid token is ignored by both
+/// sides), input events are forwarded, and `disconnect` cancels the backend
+/// session — the plugin's event loop ends — with a normal 1000 close.
+#[tokio::test]
+async fn web_tunnel_vnc_bwcap_binary_image_toggles_input_and_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = backend.local_addr().unwrap();
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(guacd::serve(
+        backend,
+        Arc::new(guacd::Registry::new().with(VncFlowSpy { done: done_tx })),
+        guacd::ServerConfig::default(),
+        shutdown.clone(),
+    ));
+    let service = app(dir.path(), address, shutdown.clone()).await;
+    let cookie = login(&service).await;
+    let (_, _, connection) = call(
+        &service,
+        "POST",
+        "/api/connections",
+        Some(json!({
+            "name": "Mac mini",
+            "protocol": "vnc",
+            "params": {"hostname": "mac.local", "port": "5900"}
+        })),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web = listener.local_addr().unwrap();
+    let serving = service.clone();
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            serving.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { stop.cancelled().await })
+        .await
+        .unwrap();
+    });
+    let id = connection["id"].as_str().unwrap();
+    let mut reader = FlowReader::new(
+        open_flow_tunnel(&cookie, web, id, "binary=1&bwcap=1&width=320&height=160").await,
+    );
+
+    // The opening sequence: uuid, caps log, size, one binary frame, sync —
+    // in exactly that order (the frame is the binary image channel).
+    let mut order: Vec<String> = Vec::new();
+    let mut frame: Option<BinaryFrame> = None;
+    while !order.iter().any(|o| o == "sync") {
+        for unit in reader.next().await {
+            match unit {
+                FlowUnit::Text(i) => order.push(if i.opcode.is_empty() {
+                    "uuid".to_string()
+                } else {
+                    i.opcode.clone()
+                }),
+                FlowUnit::Binary(f) => {
+                    frame = Some(f);
+                    order.push("frame".to_string());
+                }
+                other => panic!("tunnel ended before the opening sequence: {other:?}"),
+            }
+        }
+    }
+    assert_eq!(order, ["uuid", "log", "size", "frame", "sync"]);
+    let frame = frame.unwrap();
+    assert_eq!(frame.stream, 0);
+    assert_eq!(frame.x, 0);
+    assert_eq!(frame.y, 0);
+    assert_eq!(frame.mime, Mime::Png);
+    assert_eq!(
+        &frame.data[..8],
+        &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    );
+    assert!(frame.data[8..].iter().all(|&b| b == 0xAB));
+
+    // The toggles reach the daemon: `on` then `off`, each echoed back.
+    reader
+        .socket
+        .send(flow_text(Instruction::new("bwcap", ["on"])))
+        .await
+        .unwrap();
+    assert_eq!(
+        expect_log(&mut reader, "bandwidth=true").await,
+        ["bandwidth=true"]
+    );
+    reader
+        .socket
+        .send(flow_text(Instruction::new("bwcap", ["off"])))
+        .await
+        .unwrap();
+    assert_eq!(
+        expect_log(&mut reader, "bandwidth=false").await,
+        ["bandwidth=false"]
+    );
+
+    // An invalid token is ignored by both sides: sending it then a valid
+    // `on` yields exactly one bandwidth log — the invalid one produced
+    // none (it would appear before `want` otherwise).
+    reader
+        .socket
+        .send(flow_text(Instruction::new("bwcap", ["maybe"])))
+        .await
+        .unwrap();
+    reader
+        .socket
+        .send(flow_text(Instruction::new("bwcap", ["on"])))
+        .await
+        .unwrap();
+    assert_eq!(
+        expect_log(&mut reader, "bandwidth=true").await,
+        ["bandwidth=true"]
+    );
+
+    // Input events are forwarded: a key and a mouse move.
+    reader
+        .socket
+        .send(flow_text(Instruction::new("key", ["97", "1"])))
+        .await
+        .unwrap();
+    assert_eq!(
+        expect_log(&mut reader, "key=97:true").await,
+        ["key=97:true"]
+    );
+    reader
+        .socket
+        .send(flow_text(Instruction::new("mouse", ["10", "20", "1"])))
+        .await
+        .unwrap();
+    assert_eq!(
+        expect_log(&mut reader, "mouse=10,20,1").await,
+        ["mouse=10,20,1"]
+    );
+
+    // Cancellation: `disconnect` reaches the backend (the plugin's event
+    // loop ends and signals `done`) and the tunnel closes with 1000.
+    reader
+        .socket
+        .send(flow_text(Instruction::new(
+            "disconnect",
+            Vec::<String>::new(),
+        )))
+        .await
+        .unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(2), done_rx.recv())
+        .await
+        .expect("the backend session must be cancelled by disconnect")
+        .expect("the plugin must signal its teardown");
+    assert_eq!(closed, "closed");
+    close_flow(&mut reader).await;
+
+    shutdown.cancel();
+}
+
+/// Negotiation effectiveness boundary: a session that did NOT negotiate
+/// `bwcap` (here a VNC binary tunnel without `?bwcap=1`, so the gateway built
+/// no egress shaper) drops a `bwcap` control — it is neither forwarded to the
+/// backend nor effective at the gateway. The test sends `bwcap on` (dropped)
+/// then a `key` (forwarded); the daemon logs only the key, proving the
+/// `bwcap` never reached it. A legacy client never sends `bwcap` at all and is
+/// byte-for-byte unchanged (covered by the existing tunnel tests).
+#[tokio::test]
+async fn web_tunnel_vnc_bwcap_control_is_dropped_when_not_negotiated() {
+    let dir = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = backend.local_addr().unwrap();
+    let (done_tx, _done_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(guacd::serve(
+        backend,
+        Arc::new(guacd::Registry::new().with(VncFlowSpy { done: done_tx })),
+        guacd::ServerConfig::default(),
+        shutdown.clone(),
+    ));
+    let service = app(dir.path(), address, shutdown.clone()).await;
+    let cookie = login(&service).await;
+    let (_, _, connection) = call(
+        &service,
+        "POST",
+        "/api/connections",
+        Some(json!({
+            "name": "Mac mini",
+            "protocol": "vnc",
+            "params": {"hostname": "mac.local", "port": "5900"}
+        })),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web = listener.local_addr().unwrap();
+    let serving = service.clone();
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            serving.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { stop.cancelled().await })
+        .await
+        .unwrap();
+    });
+    let id = connection["id"].as_str().unwrap();
+    // `?binary=1` without `?bwcap=1`: a binary VNC tunnel, but NOT a
+    // negotiated bwcap saver — the gateway builds no egress shaper.
+    let mut reader =
+        FlowReader::new(open_flow_tunnel(&cookie, web, id, "binary=1&width=320&height=160").await);
+    // Consume the opening sequence (uuid, caps log, size, frame, sync).
+    while {
+        let mut saw_sync = false;
+        for unit in reader.next().await {
+            if let FlowUnit::Text(i) = unit {
+                saw_sync |= i.opcode == "sync";
+            }
+        }
+        !saw_sync
+    } {}
+    // A `bwcap on` on a non-negotiated session must be dropped, then a key
+    // (forwarded) proves the tunnel is otherwise live.
+    reader
+        .socket
+        .send(flow_text(Instruction::new("bwcap", ["on"])))
+        .await
+        .unwrap();
+    reader
+        .socket
+        .send(flow_text(Instruction::new("key", ["97", "1"])))
+        .await
+        .unwrap();
+    let logs = expect_log(&mut reader, "key=97:true").await;
+    assert_eq!(
+        logs,
+        ["key=97:true"],
+        "a non-negotiated bwcap control must be dropped, not forwarded to the backend"
+    );
+    close_flow(&mut reader).await;
     shutdown.cancel();
 }
 
@@ -1744,7 +2373,13 @@ async fn web_tunnel_ignores_webrtc_when_disabled() {
     }
     assert_eq!(
         log.unwrap(),
-        ["webrtc=false", "binary=false", "media=false"],
+        [
+            "webrtc=false",
+            "binary=false",
+            "vscale=false",
+            "bwcap=false",
+            "media=false",
+        ],
         "the disabled switch must drop the webrtc handshake instruction"
     );
     shutdown.cancel();
@@ -2699,4 +3334,372 @@ async fn import_endpoints_enforce_concurrency_limit_before_reading_body() {
         preview["connections"][0]["params"]["hostname"],
         "after.example"
     );
+}
+
+/// A plugin for the legacy burst acceptance: it blasts `units` text
+/// instructions — more than the old 256-slot egress queue — as fast as the
+/// session writer allows, then syncs and serves until teardown. A
+/// legitimate burst must flow through the demand-driven gateway FIFO in
+/// order; a full FIFO parks the backend, it never disconnects the tunnel.
+struct BurstSpy {
+    units: usize,
+}
+impl ProtocolPlugin for BurstSpy {
+    fn name(&self) -> &'static str {
+        "ssh"
+    }
+    fn arg_names(&self) -> &'static [&'static str] {
+        &[
+            "hostname",
+            "port",
+            "username",
+            "password",
+            "private-key",
+            "passphrase",
+        ]
+    }
+    fn run(&self, mut ctx: SessionCtx, _params: Params) -> BoxFuture<Result<(), SessionError>> {
+        let units = self.units;
+        Box::pin(async move {
+            ctx.tx
+                .send(Instruction::new("size", ["0", "320", "160"]))
+                .await?;
+            for index in 0..units {
+                ctx.tx
+                    .send(Instruction::new("burst", [index.to_string()]))
+                    .await?;
+            }
+            ctx.tx.sync().await?;
+            while let Some(_event) = ctx.events.recv().await {}
+            Ok(())
+        })
+    }
+}
+
+/// A VNC plugin for the bounded-backpressure acceptance: after the browser
+/// turns shaping on (`bwcap on`), it blasts `frame_count` binary frames
+/// totalling far beyond the gateway bucket's burst capacity, so the shaped
+/// writer paces the egress and the FIFO stays full while the test pushes
+/// ping, key, mouse and ack through the saturated path. Events after the
+/// burst are echoed as `log`; teardown is signalled through `done`.
+struct VncBurstSpy {
+    frame_count: usize,
+    frame_bytes: usize,
+    done: tokio::sync::mpsc::UnboundedSender<String>,
+}
+impl ProtocolPlugin for VncBurstSpy {
+    fn name(&self) -> &'static str {
+        "vnc"
+    }
+    fn arg_names(&self) -> &'static [&'static str] {
+        &["hostname", "port"]
+    }
+    fn run(&self, mut ctx: SessionCtx, _params: Params) -> BoxFuture<Result<(), SessionError>> {
+        let frame_count = self.frame_count;
+        let frame_bytes = self.frame_bytes;
+        let done = self.done.clone();
+        Box::pin(async move {
+            ctx.tx
+                .send(Instruction::new("size", ["0", "320", "160"]))
+                .await?;
+            // Wait for the browser's `bwcap on` so the gateway shaper is
+            // enabled for the whole burst.
+            while let Some(event) = ctx.events.recv().await {
+                if let InputEvent::Bandwidth { enabled: true } = event {
+                    ctx.tx
+                        .send(Instruction::new("log", ["bandwidth=true"]))
+                        .await?;
+                    break;
+                }
+            }
+            for index in 0..frame_count {
+                let mut data = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+                data.resize(8 + frame_bytes, 0xCD);
+                ctx.tx
+                    .send_frame(BinaryFrame {
+                        stream: 0,
+                        x: 0,
+                        y: index as i32,
+                        mime: Mime::Png,
+                        data,
+                    })
+                    .await?;
+            }
+            ctx.tx.sync().await?;
+            while let Some(event) = ctx.events.recv().await {
+                let label = match event {
+                    InputEvent::Bandwidth { enabled } => format!("bandwidth={enabled}"),
+                    InputEvent::Key { keysym, pressed } => format!("key={keysym}:{pressed}"),
+                    InputEvent::Mouse { x, y, mask } => format!("mouse={x},{y},{mask}"),
+                    _ => "other".to_string(),
+                };
+                ctx.tx.send(Instruction::new("log", [label])).await?;
+            }
+            let _ = done.send("closed".to_string());
+            Ok(())
+        })
+    }
+}
+
+/// Bounded-backpressure acceptance (legacy): a legitimate burst of 300 text
+/// instructions — more than the old 256-slot queue — flows through the
+/// demand-driven gateway FIFO in exact order while the browser reads
+/// normally; the tunnel stays healthy and closes with 1000.
+#[tokio::test]
+async fn web_tunnel_legacy_burst_over_queue_capacity_arrives_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = backend.local_addr().unwrap();
+    tokio::spawn(guacd::serve(
+        backend,
+        Arc::new(guacd::Registry::new().with(BurstSpy { units: 300 })),
+        guacd::ServerConfig::default(),
+        shutdown.clone(),
+    ));
+    let service = app(dir.path(), address, shutdown.clone()).await;
+    let cookie = login(&service).await;
+    let (_, _, connection) = call(
+        &service,
+        "POST",
+        "/api/connections",
+        Some(draft()),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web = listener.local_addr().unwrap();
+    let serving = service.clone();
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            serving.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { stop.cancelled().await })
+        .await
+        .unwrap();
+    });
+    let id = connection["id"].as_str().unwrap();
+    // A legacy client: no `?binary=1`, no shaping — the text-only path.
+    let mut reader = FlowReader::new(open_flow_tunnel(&cookie, web, id, "").await);
+
+    // uuid first, then the 300-unit burst in order, then sync.
+    let mut seen_uuid = false;
+    let mut bursts: Vec<String> = Vec::with_capacity(300);
+    let mut saw_sync = false;
+    while !(seen_uuid && bursts.len() == 300 && saw_sync) {
+        for unit in reader.next().await {
+            match unit {
+                FlowUnit::Text(i) if i.opcode.is_empty() => {
+                    assert!(bursts.is_empty(), "the uuid must come before the burst");
+                    seen_uuid = true;
+                }
+                FlowUnit::Text(i) if i.opcode == "burst" => bursts.push(i.args[0].clone()),
+                FlowUnit::Text(i) if i.opcode == "size" => {}
+                FlowUnit::Text(i) if i.opcode == "sync" => saw_sync = true,
+                other => panic!("unexpected unit in the burst: {other:?}"),
+            }
+        }
+    }
+    let expected: Vec<String> = (0..300).map(|i| i.to_string()).collect();
+    assert_eq!(
+        bursts, expected,
+        "every unit arrives exactly once, in order"
+    );
+
+    // The tunnel stayed healthy: a clean disconnect closes with 1000.
+    close_flow(&mut reader).await;
+    shutdown.cancel();
+}
+
+/// Bounded-backpressure acceptance (shaped VNC): with the gateway shaper
+/// enabled, a burst far beyond the bucket's burst capacity keeps the egress
+/// FIFO full and the writer rate-limited. While saturated, the browser's
+/// ping, key, mouse and ack still work (a momentarily full FIFO never
+/// disconnects the tunnel), every frame arrives in order, the bwcap toggle
+/// still echoes afterwards, and disconnect cancels the backend with a 1000
+/// close.
+#[tokio::test]
+async fn web_tunnel_shaped_burst_controls_and_ping_survive_full_fifo() {
+    let dir = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = backend.local_addr().unwrap();
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(guacd::serve(
+        backend,
+        Arc::new(guacd::Registry::new().with(VncBurstSpy {
+            frame_count: 40,
+            frame_bytes: 8192,
+            done: done_tx,
+        })),
+        guacd::ServerConfig::default(),
+        shutdown.clone(),
+    ));
+    let service = app(dir.path(), address, shutdown.clone()).await;
+    let cookie = login(&service).await;
+    let (_, _, connection) = call(
+        &service,
+        "POST",
+        "/api/connections",
+        Some(json!({
+            "name": "Mac mini",
+            "protocol": "vnc",
+            "params": {"hostname": "mac.local", "port": "5900"}
+        })),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web = listener.local_addr().unwrap();
+    let serving = service.clone();
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            serving.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { stop.cancelled().await })
+        .await
+        .unwrap();
+    });
+    let id = connection["id"].as_str().unwrap();
+    let mut reader = FlowReader::new(
+        open_flow_tunnel(&cookie, web, id, "binary=1&bwcap=1&width=320&height=160").await,
+    );
+
+    // The opening: uuid, then size — in that order.
+    let mut seen_uuid = false;
+    let mut seen_size = false;
+    while !(seen_uuid && seen_size) {
+        for unit in reader.next().await {
+            match unit {
+                FlowUnit::Text(i) if i.opcode.is_empty() => seen_uuid = true,
+                FlowUnit::Text(i) if i.opcode == "size" => seen_size = true,
+                other => panic!("unexpected opening unit: {other:?}"),
+            }
+        }
+    }
+
+    // Turn shaping on; the plugin echoes it, which proves the gateway
+    // shaper is enabled, and then bursts.
+    reader
+        .socket
+        .send(flow_text(Instruction::new("bwcap", ["on"])))
+        .await
+        .unwrap();
+    let mut bandwidth_on = false;
+    while !bandwidth_on {
+        for unit in reader.next().await {
+            match unit {
+                FlowUnit::Text(i) if i.opcode == "log" && i.args == ["bandwidth=true"] => {
+                    bandwidth_on = true;
+                }
+                FlowUnit::Text(_) => {}
+                other => panic!("unexpected unit before the burst: {other:?}"),
+            }
+        }
+    }
+
+    // Saturate the egress: ping, key, mouse and ack while the burst is in
+    // flight. The FIFO is full and the writer is rate-limited; none of
+    // these may disconnect the tunnel. A pong may or may not squeeze into
+    // the full FIFO — bounded by design; it is filtered from the order
+    // assertions below.
+    reader
+        .socket
+        .send(flow_text(Instruction::new("", ["ping", "99"])))
+        .await
+        .unwrap();
+    reader
+        .socket
+        .send(flow_text(Instruction::new("key", ["97", "1"])))
+        .await
+        .unwrap();
+    reader
+        .socket
+        .send(flow_text(Instruction::new("mouse", ["10", "20", "1"])))
+        .await
+        .unwrap();
+    reader
+        .socket
+        .send(flow_text(Instruction::new("ack", Vec::<String>::new())))
+        .await
+        .unwrap();
+
+    // Drain: 40 frames in order (y = index), then sync, then the control
+    // echoes — the controls reached the backend while the egress was
+    // saturated.
+    let mut frames: Vec<i32> = Vec::with_capacity(40);
+    let mut logs: Vec<String> = Vec::new();
+    let mut saw_sync = false;
+    while frames.len() < 40 || logs.len() < 2 || !saw_sync {
+        for unit in reader.next().await {
+            match unit {
+                FlowUnit::Binary(f) => frames.push(f.y),
+                FlowUnit::Text(i) if i.opcode == "sync" => saw_sync = true,
+                FlowUnit::Text(i) if i.opcode == "log" => logs.push(i.args.join(",")),
+                // A ping reply that squeezed into the full FIFO is legal;
+                // ignore it for the order assertions.
+                FlowUnit::Text(i)
+                    if i.opcode.is_empty()
+                        && i.args.first().map(String::as_str) == Some("ping") => {}
+                other => panic!("unexpected unit during the burst: {other:?}"),
+            }
+        }
+    }
+    let expected_frames: Vec<i32> = (0..40).collect();
+    assert_eq!(
+        frames, expected_frames,
+        "every frame arrives exactly once, in order"
+    );
+    assert!(saw_sync, "the burst ends with a sync");
+    // The key and mouse echoes arrived in order (ack is consumed by the
+    // session; the ping reply is bounded): the controls reached the backend
+    // under saturation.
+    assert_eq!(
+        logs,
+        ["key=97:true", "mouse=10,20,1"],
+        "control echoes in arrival order"
+    );
+
+    // The bwcap toggle still works after saturation.
+    reader
+        .socket
+        .send(flow_text(Instruction::new("bwcap", ["off"])))
+        .await
+        .unwrap();
+    let mut bandwidth_off = false;
+    while !bandwidth_off {
+        for unit in reader.next().await {
+            match unit {
+                FlowUnit::Text(i) if i.opcode == "log" && i.args == ["bandwidth=false"] => {
+                    bandwidth_off = true;
+                }
+                FlowUnit::Text(_) => {}
+                other => panic!("unexpected unit before the toggle echo: {other:?}"),
+            }
+        }
+    }
+
+    // Cancellation: disconnect reaches the backend (the plugin's event loop
+    // ends and signals `done`) and the tunnel closes with 1000.
+    reader
+        .socket
+        .send(flow_text(Instruction::new(
+            "disconnect",
+            Vec::<String>::new(),
+        )))
+        .await
+        .unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(2), done_rx.recv())
+        .await
+        .expect("the backend session must be cancelled by disconnect")
+        .expect("the plugin must signal its teardown");
+    assert_eq!(closed, "closed");
+    close_flow(&mut reader).await;
+    shutdown.cancel();
 }

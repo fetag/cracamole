@@ -39,10 +39,54 @@ impl Default for SessionConfig {
 /// Input from the client, already decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputEvent {
-    Mouse { x: i32, y: i32, mask: u32 },
-    Key { keysym: u32, pressed: bool },
-    Resize { width: u32, height: u32 },
+    Mouse {
+        x: i32,
+        y: i32,
+        mask: u32,
+    },
+    Key {
+        keysym: u32,
+        pressed: bool,
+    },
+    Resize {
+        width: u32,
+        height: u32,
+    },
     Clipboard(String),
+    /// VNC transport-scale control, sent by an opt-in client that announced
+    /// the `vscale` handshake capability. `mode` is the wire token
+    /// (`auto`/`1440p`/`1080p`/`native`); `target` is the client's desired
+    /// output bounding box for `auto` (the mount area × device pixel ratio),
+    /// `(0, 0)` for the other modes. This is *transport* quality — the
+    /// resolution of the frames the client receives — not a remote-desktop
+    /// resize. Only the VNC plugin acts on it; every other plugin ignores it
+    /// and a client that never announced the capability never sends it.
+    Scale {
+        mode: String,
+        target: (u32, u32),
+    },
+    /// The geometry the client confirms it is currently displaying (a `vsgeom`
+    /// control from an opt-in VNC client). The VNC plugin uses it to map
+    /// pointer coordinates with the frame the client actually shows, so a
+    /// pointer during a transport-scale geometry crossing lands on the old
+    /// frame until the client confirms the new one — closing the race where
+    /// the server would otherwise map with a geometry the client has not drawn
+    /// yet. Other plugins ignore it.
+    Geometry {
+        width: u32,
+        height: u32,
+    },
+    /// VNC bandwidth-cap control (`bwcap on|off`) from an opt-in client that
+    /// announced the `bwcap` handshake capability. `enabled` selects the
+    /// 3 Mbps data-saving mode: while enabled the VNC plugin rate-limits the
+    /// raw image payload it streams to the client (bounded burst, tiled
+    /// large frames); while disabled the session streams unshaped. Resolution
+    /// (the `vscale` control) is an independent axis. Only the VNC plugin acts
+    /// on it; every other plugin ignores it and a client that never announced
+    /// the capability never sends it.
+    Bandwidth {
+        enabled: bool,
+    },
 }
 
 struct SyncState {
@@ -133,51 +177,7 @@ impl SessionTx {
     /// text `copy` instruction, bands are frames.
     pub async fn flush_display(&self, display: &mut Display) -> Result<bool, SessionError> {
         if self.caps.binary_frames {
-            let mut sent = false;
-            for item in display.flush_binary() {
-                match item {
-                    FlushItem::Size(w, h) => {
-                        self.send(Instruction::new(
-                            "size",
-                            ["0".to_string(), w.to_string(), h.to_string()],
-                        ))
-                        .await?;
-                        sent = true;
-                    }
-                    FlushItem::Copy {
-                        src_x,
-                        src_y,
-                        w,
-                        h,
-                        dst_x,
-                        dst_y,
-                    } => {
-                        // copy srcL srcX srcY srcW srcH mask dstL dstX dstY;
-                        // single layer, OVER composite (opaque framebuffer).
-                        self.send(Instruction::new(
-                            "copy",
-                            [
-                                "0".to_string(),
-                                src_x.to_string(),
-                                src_y.to_string(),
-                                w.to_string(),
-                                h.to_string(),
-                                guac_display::COMP_OVER.to_string(),
-                                "0".to_string(),
-                                dst_x.to_string(),
-                                dst_y.to_string(),
-                            ],
-                        ))
-                        .await?;
-                        sent = true;
-                    }
-                    FlushItem::Frame(frame) => {
-                        self.send_frame(frame).await?;
-                        sent = true;
-                    }
-                }
-            }
-            Ok(sent)
+            self.send_flush_items(display.flush_binary()).await
         } else {
             let out = display.flush();
             let sent = !out.is_empty();
@@ -186,6 +186,63 @@ impl SessionTx {
             }
             Ok(sent)
         }
+    }
+
+    /// Send one [`flush_display`][Self::flush_display] item list to the
+    /// client: the binary channel's mapping of `size`/`copy` control items to
+    /// text instructions and encoded bands to binary frames. Shared by the
+    /// plain flush and by a plugin's budgeted flush loop (proto-vnc's 3 Mbps
+    /// mode), so both channels' wire output is byte-identical. Returns
+    /// whether anything was emitted.
+    pub async fn send_flush_items(
+        &self,
+        items: Vec<guac_display::FlushItem>,
+    ) -> Result<bool, SessionError> {
+        let mut sent = false;
+        for item in items {
+            match item {
+                FlushItem::Size(w, h) => {
+                    self.send(Instruction::new(
+                        "size",
+                        ["0".to_string(), w.to_string(), h.to_string()],
+                    ))
+                    .await?;
+                    sent = true;
+                }
+                FlushItem::Copy {
+                    src_x,
+                    src_y,
+                    w,
+                    h,
+                    dst_x,
+                    dst_y,
+                } => {
+                    // copy srcL srcX srcY srcW srcH mask dstL dstX dstY;
+                    // single layer, OVER composite (opaque framebuffer).
+                    self.send(Instruction::new(
+                        "copy",
+                        [
+                            "0".to_string(),
+                            src_x.to_string(),
+                            src_y.to_string(),
+                            w.to_string(),
+                            h.to_string(),
+                            guac_display::COMP_OVER.to_string(),
+                            "0".to_string(),
+                            dst_x.to_string(),
+                            dst_y.to_string(),
+                        ],
+                    ))
+                    .await?;
+                    sent = true;
+                }
+                FlushItem::Frame(frame) => {
+                    self.send_frame(frame).await?;
+                    sent = true;
+                }
+            }
+        }
+        Ok(sent)
     }
 
     /// Emit a `sync` frame boundary and remember it for lag accounting.
@@ -288,7 +345,9 @@ async fn read_loop<R: AsyncRead + Unpin>(
         };
         let int = |i: usize| ins.args.get(i).and_then(|s| s.parse::<i64>().ok());
         let ev = match ins.opcode.as_str() {
-            "disconnect" => return Ok(()),
+            "disconnect" => {
+                return Ok(());
+            }
             "sync" => {
                 sync.acked.send_modify(|a| *a += 1);
                 None
@@ -313,6 +372,37 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     width: w as u32,
                     height: h as u32,
                 }),
+                _ => None,
+            },
+            // VNC transport-scale control: `vscale <mode> [width height]`.
+            // The mode token is passed through for the VNC plugin to parse;
+            // the target bounding box is only meaningful for `auto`. A
+            // malformed instruction is ignored, not fatal (like `mouse`).
+            "vscale" => {
+                let mode = ins.args.first().cloned().unwrap_or_default();
+                let target = (
+                    ins.args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0),
+                    ins.args.get(2).and_then(|s| s.parse().ok()).unwrap_or(0),
+                );
+                Some(InputEvent::Scale { mode, target })
+            }
+            // The geometry the client confirms it is displaying:
+            // `vsgeom <width> <height>`. Passed through for the VNC plugin's
+            // pointer mapping; a malformed instruction is ignored, not fatal.
+            "vsgeom" => match (int(0), int(1)) {
+                (Some(w), Some(h)) if w > 0 && h > 0 => Some(InputEvent::Geometry {
+                    width: w as u32,
+                    height: h as u32,
+                }),
+                _ => None,
+            },
+            // VNC bandwidth-cap control: `bwcap on` / `bwcap off`. Passed
+            // through for the VNC plugin's 3 Mbps data-saving mode; anything
+            // else is ignored, not fatal (like `mouse`). The capability gate
+            // lives in the plugin, as for `vscale`.
+            "bwcap" => match ins.args.first().map(String::as_str) {
+                Some("on") => Some(InputEvent::Bandwidth { enabled: true }),
+                Some("off") => Some(InputEvent::Bandwidth { enabled: false }),
                 _ => None,
             },
             "clipboard" => {

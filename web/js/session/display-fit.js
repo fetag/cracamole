@@ -79,3 +79,36 @@ export function remotePoint(x, y, geometry) {
     return { x, y };
   return { x: x / geometry.scale, y: y / geometry.scale };
 }
+
+/**
+ * Map a pointer's viewport coordinates (clientX/clientY) to remote desktop
+ * pixels through the element's rendered bounds at event time and the
+ * stream's pixel size. This is the single conversion for DOM pointer events
+ * (move/down/up/wheel): the bounds come from getBoundingClientRect when the
+ * event fires — the actual rendered layout, CSS scaling included — so a
+ * click after a window resize converts with what is on screen, never with
+ * a cached geometry or a position a previous event already scaled.
+ *
+ * @param {number} clientX  viewport-relative X, in CSS pixels
+ * @param {number} clientY  viewport-relative Y, in CSS pixels
+ * @param {?{left:number, top:number, width:number, height:number}} rect
+ *     the element's rendered bounds at event time
+ * @param {number} streamWidth  remote desktop width, in pixels
+ * @param {number} streamHeight  remote desktop height, in pixels
+ * @returns {?{x:number, y:number}}  remote coordinates (floored), or null
+ *   when the bounds or the stream size are degenerate — the caller then
+ *   falls back to the scale-based remotePoint mapping instead of losing
+ *   the event
+ */
+export function clientPoint(clientX, clientY, rect, streamWidth, streamHeight) {
+  const positive = value =>
+    typeof value === 'number' && Number.isFinite(value) && value > 0;
+  if (!rect || !positive(rect.width) || !positive(rect.height) ||
+      !Number.isFinite(rect.left) || !Number.isFinite(rect.top) ||
+      !positive(streamWidth) || !positive(streamHeight))
+    return null;
+  return {
+    x: Math.floor((clientX - rect.left) * streamWidth / rect.width),
+    y: Math.floor((clientY - rect.top) * streamHeight / rect.height),
+  };
+}

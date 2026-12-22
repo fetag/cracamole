@@ -287,6 +287,31 @@
   gap: var(--space-1);
 }
 
+/* Transport-quality select (VNC sessions): matches the quiet small button so
+   it sits naturally among the status bar actions. The global :focus-visible
+   rule supplies the focus ring; text-on-status-bar contrast matches the
+   buttons it sits beside. */
+.statusbar-select {
+  min-block-size: 1.75rem;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+
+.statusbar-select:hover:not(:disabled) {
+  background: var(--surface-sunken);
+}
+
+.statusbar-select:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 /* Tablets (768px–1024px portrait/landscape/split-view) and phones (<=760px) */
 @media (max-width: 1024px) {
   .drawer {

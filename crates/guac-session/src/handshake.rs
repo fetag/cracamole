@@ -29,6 +29,25 @@ pub struct ClientCaps {
     /// that said nothing gets the classic display path. Negotiated like
     /// `binary`: no arguments, presence is opt-in.
     pub webrtc: bool,
+    /// The client sent the `vscale` handshake instruction: the front end
+    /// understands the VNC transport-scale control and may receive frames at
+    /// a capped resolution. Off by default — a client that said nothing (old
+    /// web client, the native desktop, a standalone client) is never scaled
+    /// and its behaviour is untouched. Negotiated like `binary`: presence is
+    /// opt-in. Only the VNC plugin acts on the control instruction; the
+    /// capability gates it so a client that did not opt in cannot trigger a
+    /// reconfiguration.
+    pub vscale: bool,
+    /// The client sent the `bwcap` handshake instruction: the front end
+    /// understands the VNC bandwidth-cap control (`bwcap on|off`) and may
+    /// receive its image payload rate-limited (the 3 Mbps data-saving mode).
+    /// Off by default — a client that said nothing is never shaped and its
+    /// behaviour is untouched. Negotiated like `vscale`: presence is opt-in,
+    /// and only the VNC plugin acts on the control. The shaping itself rides
+    /// the binary frame channel (all current web clients announce `binary`);
+    /// a text-channel session that somehow negotiated `bwcap` stays on the
+    /// explicit reserved path (unshaped, logged) — see the VNC plugin.
+    pub bwcap: bool,
 }
 
 impl Default for ClientCaps {
@@ -43,6 +62,8 @@ impl Default for ClientCaps {
             timezone: None,
             binary_frames: false,
             webrtc: false,
+            vscale: false,
+            bwcap: false,
         }
     }
 }
@@ -125,6 +146,15 @@ where
             // Presence of the `webrtc` instruction opts the client into the
             // H.264 WebRTC media path; like `binary`, arguments are unused.
             "webrtc" => caps.webrtc = true,
+            // Presence of the `vscale` instruction opts the client into VNC
+            // transport scaling; the mode/target ride a mid-session control
+            // instruction, so handshake arguments are unused (presence only).
+            "vscale" => caps.vscale = true,
+            // Presence of the `bwcap` instruction opts the client into the
+            // VNC bandwidth-cap control (3 Mbps data-saving mode); the on/off
+            // state rides a mid-session control instruction, so handshake
+            // arguments are unused (presence only).
+            "bwcap" => caps.bwcap = true,
             "timezone" => caps.timezone = ins.args.into_iter().next().filter(|s| !s.is_empty()),
             // Other handshake-time instructions (e.g. "name") are accepted and ignored.
             other => tracing::debug!(opcode = other, "ignoring handshake instruction"),

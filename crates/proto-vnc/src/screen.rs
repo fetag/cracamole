@@ -59,6 +59,38 @@ fn allocation_kib(width: u32, height: u32) -> Result<u32, SessionError> {
     Ok(bytes.div_ceil(1024) as u32)
 }
 
+/// The shared per-process render budget (see [`Screen`]). Exposed to the
+/// scaled-output pipeline in [`crate::scale`], which reserves the second
+/// framebuffer from the *same* semaphore so the native and scaled framebuffers
+/// of one session — and the resize peaks of both — stay inside the unchanged
+/// 256 MiB bound.
+pub(crate) fn budget() -> &'static Arc<Semaphore> {
+    static BUDGET: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    BUDGET.get_or_init(|| Arc::new(Semaphore::new(RENDER_BUDGET_KIB)))
+}
+
+/// The validated render reservation size (KiB) for a geometry, or an error
+/// when the geometry is outside the VNC policy. Shared by the native screen
+/// and the scaled-output pipeline so both draw from one budget accounting.
+pub(crate) fn allocation_kib_for(width: u32, height: u32) -> Result<u32, SessionError> {
+    allocation_kib(width, height)
+}
+
+/// Serialises every test in this crate that touches the process-wide render
+/// budget — the native [`Screen`] tests and the [`crate::scale`] pipeline
+/// tests alike. The budget is one static shared by every session in the test
+/// binary, and the budget-pressure tests deliberately fill it, so without a
+/// single common lock the two test modules would race for the same permits.
+/// Poison recovery keeps a panicking test from cascading into the others.
+#[cfg(test)]
+pub(crate) static GLOBAL_BUDGET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Acquire the shared test-budget lock (see [`GLOBAL_BUDGET`]).
+#[cfg(test)]
+pub(crate) fn guard_global_budget() -> std::sync::MutexGuard<'static, ()> {
+    GLOBAL_BUDGET.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub struct Screen {
     pub display: Display,
     /// The steady-state render reservation: one permit covering
@@ -67,11 +99,6 @@ pub struct Screen {
     /// the old framebuffer — freed only by the copy — never loses its
     /// budget; the swap to the single new permit happens afterwards.
     permit: OwnedSemaphorePermit,
-}
-
-fn budget() -> &'static Arc<Semaphore> {
-    static BUDGET: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    BUDGET.get_or_init(|| Arc::new(Semaphore::new(RENDER_BUDGET_KIB)))
 }
 
 fn acquire(width: u32, height: u32) -> Result<OwnedSemaphorePermit, SessionError> {
@@ -200,16 +227,6 @@ mod tests {
         let _guard = guard_global_budget();
         let screen = Screen::new(5120, 2880).unwrap();
         assert_eq!(screen.size(), (5120, 2880));
-    }
-
-    /// Serialises the tests that touch the process-wide render budget: the
-    /// budget is a static shared by every Screen in this test binary, and the
-    /// budget-pressure tests below deliberately fill it. Poison recovery keeps
-    /// a panicking test from cascading into the others.
-    static GLOBAL_BUDGET: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn guard_global_budget() -> std::sync::MutexGuard<'static, ()> {
-        GLOBAL_BUDGET.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     #[test]

@@ -24,7 +24,7 @@ function setStatus(text, dotState) {
 }
 
 function setControls(connected) {
-  for (const id of ['toggle-clipboard', 'toggle-keybar', 'collapse-chrome', 'toggle-display-mode']) $(id).disabled = !connected;
+  for (const id of ['toggle-clipboard', 'toggle-keybar', 'collapse-chrome', 'toggle-display-mode', 'transport-quality', 'toggle-bandwidth-save']) $(id).disabled = !connected;
   const params = current?.connection.params || {};
   const canPaste = connected && params['read-only'] !== 'true' && params['disable-paste'] !== 'true';
   $('quick-paste').disabled = !canPaste;
@@ -208,6 +208,17 @@ export async function openSession(connection, { webrtc } = {}) {
   const desktop = connection.protocol === 'rdp' || connection.protocol === 'vnc';
   $('toggle-display-mode').hidden = !desktop;
   $('toggle-display-mode').setAttribute('aria-pressed', 'true');
+  // Transport quality (VNC only): the resolution cap on received frames, a
+  // separate control from the display mode above. Reset to the default (auto)
+  // for each session; the select drives session.setTransportQuality.
+  const vnc = connection.protocol === 'vnc';
+  $('transport-quality').hidden = !vnc;
+  $('transport-quality').value = 'auto';
+  // Data-saving mode (VNC only): the 3 Mbps cap on the received image
+  // payload, an axis independent of the resolution select. Reset to off for
+  // each session; the toggle drives session.setBandwidthSave.
+  $('toggle-bandwidth-save').hidden = !vnc;
+  $('toggle-bandwidth-save').setAttribute('aria-pressed', 'false');
   renderKeybar();
   const target = current;
   setControls(false);
@@ -284,6 +295,9 @@ export function closeSession({ fromHistory = false, keepHistory = false } = {}) 
   $('back-to-menu').hidden = true;
   $('send-cad').hidden = true;
   $('toggle-display-mode').hidden = true;
+  $('transport-quality').hidden = true;
+  $('toggle-bandwidth-save').hidden = true;
+  $('toggle-bandwidth-save').setAttribute('aria-pressed', 'false');
   $('status-meta').textContent = '';
   $('overlay-endpoint').textContent = '';
   $('clipboard-text').value = '';
@@ -349,6 +363,29 @@ export function initStage(callbacks) {
     const next = session.getDisplayMode() === 'fit' ? 'actual' : 'fit';
     if (session.setDisplayMode(next))
       $('toggle-display-mode').setAttribute('aria-pressed', String(next === 'fit'));
+  });
+  // Transport quality (VNC): the select drives the session's received-frame
+  // resolution cap. A rejected mode (non-VNC, disposed) reverts the control to
+  // the session's actual quality so the UI never lies about the state.
+  $('transport-quality').addEventListener('change', event => {
+    const session = current?.session;
+    if (!session?.setTransportQuality) return;
+    const mode = event.target.value;
+    if (!session.setTransportQuality(mode)) event.target.value = session.getTransportQuality() ?? 'auto';
+  });
+  // Data-saving mode (VNC): the toggle drives the session's 3 Mbps image
+  // payload cap, independent of the resolution select. A rejected toggle
+  // (non-VNC, disposed) reverts aria-pressed to the session's actual state so
+  // the UI never lies about it.
+  $('toggle-bandwidth-save').addEventListener('click', () => {
+    const session = current?.session;
+    if (!session?.setBandwidthSave) return;
+    const next = session.getBandwidthSave() !== true;
+    session.setBandwidthSave(next);
+    $('toggle-bandwidth-save').setAttribute(
+      'aria-pressed',
+      String(session.getBandwidthSave() === true),
+    );
   });
   $('send-cad').addEventListener('click', () => current?.session?.sendCombo(CTRL_ALT_DEL));
   $('toggle-clipboard').addEventListener('click', () => {

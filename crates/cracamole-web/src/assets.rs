@@ -129,6 +129,16 @@ pub static ASSETS: &[Asset] = &[
     asset!("js/session/webrtc.js", JS, "js/session/webrtc.js"),
     asset!("js/session/webrtc-gate.js", JS, "js/session/webrtc-gate.js"),
     asset!("js/session/display-fit.js", JS, "js/session/display-fit.js"),
+    asset!(
+        "js/session/transport-scale.js",
+        JS,
+        "js/session/transport-scale.js"
+    ),
+    asset!(
+        "js/session/pointer-mapping.js",
+        JS,
+        "js/session/pointer-mapping.js"
+    ),
     asset!("js/session/video-view.js", JS, "js/session/video-view.js"),
     asset!("js/session/text.js", JS, "js/session/text.js"),
     asset!("js/session/keys.js", JS, "js/session/keys.js"),

@@ -33,3 +33,10 @@ jpeg-encoder = "0.7"
 # Pinned to the exact version proto-media encodes with (Stage 0a), so the
 # integration tests decode with the same codec build.
 openh264 = "=0.9.10"
+
+# Transport-scale bandwidth/encode benchmark: a synthetic 5K Display resampled
+# to the capped outputs, measuring wire bytes and synchronous encode time with
+# no Xvnc/browser (run: `cargo bench -p proto-vnc --bench transport_scale`).
+[[bench]]
+name = "transport_scale"
+harness = false

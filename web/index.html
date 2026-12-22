@@ -161,6 +161,12 @@
         <button id="toggle-clipboard" class="btn btn--quiet btn--small" type="button" aria-expanded="false" aria-controls="clipboard-panel" disabled>剪貼簿</button>
         <button id="toggle-keybar" class="btn btn--quiet btn--small" type="button" aria-pressed="false" aria-controls="keybar" disabled>輔助鍵</button>
         <button id="toggle-display-mode" class="btn btn--quiet btn--small" type="button" aria-pressed="true" disabled hidden>適合視窗</button>
+        <select id="transport-quality" class="statusbar-select" aria-label="傳輸品質" title="傳輸品質：限制瀏覽器收到的畫面解析度（上限 2560×1440），與適合視窗／原始大小顯示無關" disabled hidden>
+          <option value="auto">自動</option>
+          <option value="1440p">1440p</option>
+          <option value="1080p">1080p</option>
+        </select>
+        <button id="toggle-bandwidth-save" class="btn btn--quiet btn--small" type="button" aria-pressed="false" title="省流量模式：將伺服器送到瀏覽器的影像資料速率限制在 3 Mbps（375,000 位元組／秒，有界突發），大幀分段串流；解析度選項仍獨立，與適合視窗／原始大小顯示無關" disabled hidden>省流量 3 Mbps</button>
         <button id="send-cad" class="btn btn--quiet btn--small" type="button" hidden>Ctrl+Alt+Del</button>
         <button id="collapse-chrome" class="btn btn--quiet btn--small" type="button" aria-expanded="true" disabled>最大畫面</button>
         <button id="toggle-fullscreen" class="btn btn--quiet btn--small" type="button" aria-pressed="false">全螢幕</button>

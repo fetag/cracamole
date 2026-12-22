@@ -29,6 +29,23 @@ pub struct SimClient {
     /// into the H.264 WebRTC media path (Phase 3 Stage 0c). Set before
     /// [`SimClient::handshake`].
     pub webrtc: bool,
+    /// Send the `vscale` handshake instruction, opting the simulated client
+    /// into VNC transport scaling. Set before [`SimClient::handshake`]. The
+    /// mode/target ride a mid-session `vscale` control instruction (see
+    /// [`SimClient::send`]); the capability only gates that control.
+    pub vscale: bool,
+    /// Send the `bwcap` handshake instruction, opting the simulated client
+    /// into the VNC bandwidth-cap control (the 3 Mbps data-saving mode). Set
+    /// before [`SimClient::handshake`]. The on/off state rides a mid-session
+    /// `bwcap` control instruction; the capability only gates that control.
+    pub bwcap: bool,
+    /// Announce `image/jpeg` in the handshake, opting the simulated client
+    /// into the lossy JPEG path. Set before [`SimClient::handshake`]; the
+    /// default (true) matches a real client. A test whose pixel-exact
+    /// promises must not meet a lossy codec sets it false — a lossless
+    /// fixture (the band-level JPEG gate then stays closed for that
+    /// session, exactly as for a client that never announced the format).
+    pub jpeg: bool,
 }
 
 /// One unit received from the server: a text instruction or a binary frame.
@@ -57,6 +74,9 @@ impl SimClient {
             log: vec![],
             binary: false,
             webrtc: false,
+            vscale: false,
+            bwcap: false,
+            jpeg: true,
         }
     }
 
@@ -213,9 +233,11 @@ impl SimClient {
         self.send(Instruction::new("video", Vec::<String>::new()))
             .await
             .unwrap();
-        self.send(Instruction::new("image", ["image/png", "image/jpeg"]))
-            .await
-            .unwrap();
+        let mut image = vec!["image/png".to_string()];
+        if self.jpeg {
+            image.push("image/jpeg".to_string());
+        }
+        self.send(Instruction::new("image", image)).await.unwrap();
         if self.binary {
             // Opt into the binary frame channel; see ClientCaps::binary_frames.
             self.send(Instruction::new("binary", Vec::<String>::new()))
@@ -225,6 +247,21 @@ impl SimClient {
         if self.webrtc {
             // Opt into the H.264 WebRTC media path; see ClientCaps::webrtc.
             self.send(Instruction::new("webrtc", Vec::<String>::new()))
+                .await
+                .unwrap();
+        }
+        if self.vscale {
+            // Opt into VNC transport scaling; see ClientCaps::vscale. The
+            // mode/target ride a mid-session `vscale` control instruction.
+            self.send(Instruction::new("vscale", Vec::<String>::new()))
+                .await
+                .unwrap();
+        }
+        if self.bwcap {
+            // Opt into the VNC bandwidth cap (3 Mbps data-saving mode); see
+            // ClientCaps::bwcap. The on/off state rides a mid-session `bwcap`
+            // control instruction.
+            self.send(Instruction::new("bwcap", Vec::<String>::new()))
                 .await
                 .unwrap();
         }

@@ -264,6 +264,9 @@ pub async fn run_terminal(
                                 .await;
                         }
                     }
+                    // VNC transport scaling is meaningless for a terminal;
+                    // ignored (a client that never opted in never sends it).
+                    InputEvent::Scale { .. } | InputEvent::Geometry { .. } | InputEvent::Bandwidth { .. } => {}
                 }
                 dirty = true;
             }

@@ -5,7 +5,17 @@ import { MODIFIER_KEYSYMS } from './keys.js';
 import { classify } from './reasons.js';
 import { encodeClipboard, receiveClipboard, sendClipboard } from './text.js';
 import { createBinaryTunnel } from './tunnel.js';
-import { fitGeometry, remotePoint } from './display-fit.js';
+import { fitGeometry } from './display-fit.js';
+import { createPointerForwarder } from './pointer-mapping.js';
+import {
+  BANDWIDTH_CAP_BPS,
+  DEFAULT_TRANSPORT_MODE,
+  bandwidthInstruction,
+  computeAutoTarget,
+  geometryInstruction,
+  isTransportMode,
+  scaleInstruction,
+} from './transport-scale.js';
 import { startWebRTC } from './webrtc.js';
 
 const keyboards = new WeakMap(); // Guacamole.Keyboard cannot be detached, so one per mount element
@@ -116,8 +126,9 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
   // framebuffer size) cannot resize the remote desktop server-side, so the
   // client scales it; RDP and the terminals resize server-side and already
   // roughly match the window. The applied geometry is remembered for the
-  // pointer mapping: the canvas Mouse handler and the video handler both
-  // convert element-local coordinates with the same remotePoint division.
+  // pointer mapping fallback: the canvas and the video share the
+  // single-conversion pointer forwarder (pointer-mapping.js), which uses
+  // this geometry only for synthetic dispatches without DOM coordinates.
   let canvasGeometry = null;
   const fitDisplay = () => {
     const width = display.getWidth();
@@ -134,8 +145,13 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
     canvasGeometry = geometry;
     display.scale(geometry.scale);
   };
-  // Re-fit when the remote display changes size (server-side resize).
-  display.onresize = fitDisplay;
+  // Re-fit when the remote display changes size (server-side resize), and —
+  // for a transport-capable VNC session — confirm the geometry now on screen so
+  // the server maps pointers with the frame the browser actually shows.
+  display.onresize = () => {
+    fitDisplay();
+    reportTransportGeometry();
+  };
   const host = document.createElement('div');
   host.className = 'display-host';
   host.append(display.getElement());
@@ -184,6 +200,106 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
   // instead, so they always use the shrink-only policy.
   let displayMode = 'fit';
   const fitPolicy = () => (isDesktop ? displayMode : 'shrink');
+
+  // Transport quality (Phase 5, VNC only): the resolution cap on received
+  // frames, orthogonal to the CSS display mode above. `auto` (default) asks
+  // for the mount in device pixels (display area × DPR), debounced on resize;
+  // the fixed modes send their token. The server (proto-vnc scale.rs) is the
+  // hard enforcement point — it clamps every mode to the 2560×1440 ceiling
+  // (orientation-matched) and never enlarges the source, so a Web VNC session
+  // never receives a 4K or native 5K frame. `tunnelOpen` gates every send: a
+  // control instruction may only ride a connected tunnel, and it keeps the
+  // mocked-DOM tests (whose tunnel never opens) from sending.
+  const transportCapable = connection.protocol === 'vnc';
+  let transportQuality = DEFAULT_TRANSPORT_MODE;
+  let transportTimer = null;
+  let tunnelOpen = false;
+
+  function sendTransportScale() {
+    if (disposed || !transportCapable || !tunnelOpen) return;
+    let elements;
+    if (transportQuality === 'auto') {
+      // Not laid out yet: skip; the ResizeObserver retries with a real size.
+      if (mount.clientWidth < 1 || mount.clientHeight < 1) return;
+      const target = computeAutoTarget(
+        mount.clientWidth,
+        mount.clientHeight,
+        window.devicePixelRatio || 1,
+      );
+      elements = scaleInstruction('auto', target);
+    } else {
+      elements = scaleInstruction(transportQuality);
+    }
+    if (elements) tunnel.sendMessage(...elements);
+  }
+
+  // The geometry the browser confirms it is displaying. Sent on every remote
+  // size change (a `vsgeom` control) so the server maps pointer coordinates
+  // with the frame actually on screen: during a transport-scale geometry
+  // crossing the server keeps using the old confirmed geometry until the
+  // browser applies the new frame and re-confirms, closing the race where a
+  // click would otherwise land at the wrong native position. Tracked so an
+  // unchanged size (e.g. a mount re-fit) never re-sends. Gated on the tunnel
+  // and the VNC capability like every other transport control.
+  let lastGeometryReport = null;
+  function reportTransportGeometry() {
+    if (disposed || !transportCapable || !tunnelOpen) return;
+    const width = display.getWidth();
+    const height = display.getHeight();
+    if (!width || !height) return;
+    if (
+      lastGeometryReport &&
+      lastGeometryReport.width === width &&
+      lastGeometryReport.height === height
+    ) {
+      return;
+    }
+    const elements = geometryInstruction(width, height);
+    if (elements) {
+      lastGeometryReport = { width, height };
+      tunnel.sendMessage(...elements);
+    }
+  }
+
+  // Debounced re-computation for `auto` only: a window drag fires the observer
+  // continuously, and the server rate-limits reconfigurations anyway. Fixed
+  // modes do not depend on the mount size, so they are sent immediately by
+  // setTransportQuality instead.
+  function scheduleTransportScale() {
+    if (disposed || !transportCapable || !tunnelOpen) return;
+    if (transportQuality !== 'auto') return;
+    window.clearTimeout(transportTimer);
+    transportTimer = window.setTimeout(() => {
+      transportTimer = null;
+      sendTransportScale();
+    }, 250);
+  }
+
+  // Data-saving mode (VNC only): the 3 Mbps cap on the image payload the
+  // browser receives, an axis independent of the resolution select above.
+  // The server (proto-vnc bandwidth.rs) counts the raw encoded image bytes it
+  // streams toward the browser and refills a bounded-burst token bucket at
+  // exactly BANDWIDTH_CAP_BPS; large frames stream in tiles while later
+  // updates merge into the framebuffer. Off by default: a session that never
+  // toggles behaves byte-for-byte as before. `tunnelOpen` gates every send
+  // like the transport controls.
+  let bandwidthSave = false;
+  // Re-announce the current state when a tunnel (re-)opens. Only an enabled
+  // state needs sending: the server's default is off, so a disabled state is
+  // the silent no-op it already is.
+  function sendBandwidthSave() {
+    if (disposed || !transportCapable || !tunnelOpen) return;
+    if (!bandwidthSave) return;
+    tunnel.sendMessage(...bandwidthInstruction(true));
+  }
+  // The toggle itself: sends both directions (off must reach the server to
+  // remove a cap), or is remembered for the tunnel-open re-announce.
+  function applyBandwidthSave(enabled) {
+    if (disposed || !transportCapable) return false;
+    bandwidthSave = enabled;
+    if (tunnelOpen) tunnel.sendMessage(...bandwidthInstruction(enabled));
+    return true;
+  }
 
   function setState(next, info) {
     if (disposed || state === 'closed') return;
@@ -299,6 +415,18 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
   tunnel.onerror = fail;
   tunnel.onstatechange = tunnelState => {
     if (tunnelState === Guacamole.Tunnel.State.CLOSED) client.disconnect();
+    // The tunnel just opened: a `vscale` control may now ride it. If the
+    // session is already connected, send the initial transport-quality request
+    // (the other ordering — client CONNECTED after the tunnel opened — is
+    // covered in client.onstatechange below, so exactly one send wins). The
+    // data-saving mode re-announces its enabled state the same way.
+    if (tunnelState === Guacamole.Tunnel.State.OPEN) {
+      tunnelOpen = true;
+      if (state === 'connected' && transportCapable) {
+        sendTransportScale();
+        sendBandwidthSave();
+      }
+    }
   };
   client.onstatechange = clientState => {
     if (clientState === Guacamole.Client.State.CONNECTED) {
@@ -307,6 +435,12 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
       // Deferred out of the Guacamole state callback so a WebRTC failure (and
       // the reopen it triggers) never runs inside it.
       if (mediaPath) queueMicrotask(startWebRTCAttempt);
+      // Initial transport-quality request when the tunnel opened first; the
+      // tunnel OPEN handler covers the reverse ordering.
+      if (transportCapable && tunnelOpen) {
+        sendTransportScale();
+        sendBandwidthSave();
+      }
     } else if (clientState === Guacamole.Client.State.DISCONNECTED) {
       setState('closed', classify({ wasConnected, userInitiated, failure }));
     }
@@ -316,27 +450,31 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
     receiveClipboard(stream, onClipboard, onClipboardError);
   };
 
-  // Pointer mapping is explicit and shared with the video path: element-local
-  // coordinates (inside the fitted bounds / video box) convert to remote
-  // desktop pixels with the one remotePoint division, then go out unscaled —
-  // the vendor's applyDisplayScale division would apply a second factor.
-  // Rounding assessment: the vendor Mouse derives its coordinates from
-  // offsetLeft/offsetTop (integers), so a fractional fitted origin can be off
-  // by up to ~1 element-local pixel — that is ~1 CSS pixel on screen at any
-  // fit scale (local pixels are screen pixels), the same order as the
-  // vendor's own floor(). Bypassing it would mean duplicating the vendor
-  // Mouse's button/scroll/touch handling for a sub-perceptual gain, so the
-  // conversion stays here and the bounded error is accepted.
-  const sendRemoteMouse = (mouseState, geometry) => {
-    const point = remotePoint(mouseState.x, mouseState.y, geometry);
-    mouseState.x = Math.floor(point.x);
-    mouseState.y = Math.floor(point.y);
-    focusInput();
-    client.sendMouseState(mouseState, false);
-  };
-  const mouse = new Guacamole.Mouse(display.getElement());
-  const forwardMouse = mouseState => sendRemoteMouse(mouseState, canvasGeometry);
-  mouse.onmousedown = mouse.onmouseup = mouse.onmousemove = forwardMouse;
+  // Pointer mapping (shared with the video path via pointer-mapping.js):
+  // every dispatched mouse event is converted exactly once, from the
+  // driving DOM event's clientX/Y against the element's current rendered
+  // bounds and the stream's pixel size — never from the vendor Mouse's
+  // shared mutable state, which press/release and the wheel re-dispatch
+  // without fresh coordinates. The old write-back double-divided a click
+  // after a move and reused stale scaled positions after a resize; the
+  // outgoing state is now always a copy carrying the vendor's button/wheel
+  // masks, and the vendor state is never modified. Synthetic dispatches
+  // (Touchpad, programmatic) keep the scale-based fallback inside the
+  // forwarder; applyDisplayScale stays false so the vendor's own division
+  // never applies a second factor.
+  const displayElement = display.getElement();
+  const canvasPointer = createPointerForwarder({
+    element: displayElement,
+    streamSize: () => ({ width: display.getWidth(), height: display.getHeight() }),
+    fallbackGeometry: () => canvasGeometry,
+    focusInput,
+    sendMouseState: (state, sync) => client.sendMouseState(state, sync),
+  });
+  // The forwarder's stamp listeners must precede the vendor Mouse's own DOM
+  // listeners in the element's listener order, so it is created — and its
+  // stamps registered — before the Mouse is constructed.
+  const mouse = new Guacamole.Mouse(displayElement);
+  canvasPointer.bind(mouse);
 
   // Phase 3 Stage 0e: the H.264 media path (RDP only — VNC sessions run on
   // the classic WebSocket path by design). A `?webrtc=1` tunnel normally
@@ -383,25 +521,30 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
         // while the video is still invisible.
         video.style.visibility = 'visible';
         host.hidden = true;
-        // Mouse events must keep flowing through the Guacamole client, so bind
-        // a second Mouse to the video; the one on the hidden display element
-        // simply stops receiving events. Keyboard focus stays on the mount.
-        // The video element's box is the fitted rectangle (video-view.js lays
-        // it out with the same shared fit as the canvas), so the conversion is
-        // the one remotePoint division — the same code path as the canvas.
+        // Mouse events must keep flowing through the Guacamole client, so
+        // bind a second Mouse to the video; the one on the hidden display
+        // element simply stops receiving events. Keyboard focus stays on
+        // the mount. The video box is the fitted rectangle (video-view.js
+        // lays it out with the same shared fit as the canvas), and the
+        // pointer forwarder is the same single-conversion code path as the
+        // canvas: its stream size is the video's decoded size, and the
+        // shared fit is the synthetic-dispatch fallback geometry.
+        const videoPointer = createPointerForwarder({
+          element: video,
+          streamSize: () => ({ width: video.videoWidth, height: video.videoHeight }),
+          fallbackGeometry: () =>
+            fitGeometry(
+              video.videoWidth,
+              video.videoHeight,
+              mount.clientWidth,
+              mount.clientHeight,
+              fitPolicy(),
+            ),
+          focusInput,
+          sendMouseState: (state, sync) => client.sendMouseState(state, sync),
+        });
         const videoMouse = new Guacamole.Mouse(video);
-        const forwardVideoMouse = mouseState => {
-          const geometry = fitGeometry(
-            video.videoWidth,
-            video.videoHeight,
-            mount.clientWidth,
-            mount.clientHeight,
-            fitPolicy(),
-          );
-          sendRemoteMouse(mouseState, geometry);
-        };
-        videoMouse.onmousedown = videoMouse.onmouseup = videoMouse.onmousemove =
-          forwardVideoMouse;
+        videoPointer.bind(videoMouse);
       },
       onFail: () => {
         if (disposed) return;
@@ -427,6 +570,9 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
     if (connection.protocol !== 'vnc')
       client.sendSize(Math.max(1, mount.clientWidth), Math.max(1, mount.clientHeight));
     fitDisplay();
+    // VNC transport quality: re-compute the auto target for the new mount size
+    // (debounced). A no-op for fixed modes and non-VNC sessions.
+    scheduleTransportScale();
   });
   resizeObserver.observe(mount);
   const onFocusOut = event => {
@@ -501,6 +647,34 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
       if (webrtc) webrtc.refit();
       return true;
     },
+    // Transport quality (VNC only): the resolution cap on received frames,
+    // independent of the CSS display mode above. 'auto' (default) follows the
+    // mount × DPR (debounced); '1440p'/'1080p' are fixed caps. The server
+    // enforces the 2560×1440 ceiling and never enlarges the source.
+    // Returns false for non-VNC sessions, unknown modes, or a disposed session.
+    getTransportQuality() {
+      return transportCapable ? transportQuality : null;
+    },
+    setTransportQuality(mode) {
+      if (disposed || !transportCapable || !isTransportMode(mode)) return false;
+      transportQuality = mode;
+      window.clearTimeout(transportTimer);
+      transportTimer = null;
+      sendTransportScale();
+      return true;
+    },
+    // Data-saving mode (VNC only): the 3 Mbps cap on the received image
+    // payload, independent of the resolution quality above. The server counts
+    // raw encoded image bytes and refills a bounded-burst token bucket at
+    // exactly BANDWIDTH_CAP_BPS (decimal 3 Mbps); large frames stream in
+    // tiles while later updates merge into the framebuffer. Returns false for
+    // non-VNC sessions or a disposed session.
+    getBandwidthSave() {
+      return transportCapable ? bandwidthSave : null;
+    },
+    setBandwidthSave(enabled) {
+      return transportCapable ? applyBandwidthSave(Boolean(enabled)) : false;
+    },
     focus() {
       focusInput();
     },
@@ -512,6 +686,8 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
       if (disposed) return;
       userInitiated = true;
       disposed = true;
+      window.clearTimeout(transportTimer);
+      transportTimer = null;
       resizeObserver.disconnect();
       mount.removeEventListener('focus', onMountFocus);
       mount.removeEventListener('focusout', onFocusOut);
@@ -541,6 +717,15 @@ export function createSession({ connection, mount, onState, onClipboard, onModif
     binary: 1,
   });
   if (mediaPath) connectParams.set('webrtc', '1');
+  // VNC transport scaling: announce the `vscale` capability so the daemon-side
+  // plugin honours mid-session `vscale` control instructions (tunnel.rs gates
+  // it to VNC). RDP, terminals and the media path are unaffected.
+  if (transportCapable) connectParams.set('vscale', '1');
+  // VNC data-saving mode: announce the `bwcap` capability so the daemon-side
+  // plugin honours mid-session `bwcap on|off` control instructions (the 3 Mbps
+  // image-payload cap). The mode is off until the user enables it, so an
+  // un-toggled session streams exactly as before.
+  if (transportCapable) connectParams.set('bwcap', '1');
   client.connect(connectParams.toString());
   onState('connecting');
   return session;

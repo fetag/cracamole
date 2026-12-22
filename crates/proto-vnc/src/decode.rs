@@ -57,6 +57,24 @@ pub enum Message {
     ColourMap,
 }
 
+/// The type byte plus fixed header of one server message, as returned by
+/// [`Decoder::read_message_head`]. An `Update` carries only the rectangle
+/// count: the session reads the header without the framebuffer lock (so a
+/// static desktop parks lock-free and the transport-scale branch can resample
+/// locally), then applies the rectangles one at a time under the lock with the
+/// original validate-first, row-by-row / tile-by-tile decoder.
+#[derive(Debug)]
+pub(crate) enum Head {
+    /// A framebuffer update with `count` rectangles to follow.
+    Update { count: u16 },
+    /// A colour-map change (the palette data was discarded).
+    ColourMap,
+    /// A bell.
+    Bell,
+    /// Clipboard text: `Some` within [`MAX_CUT_TEXT`], else `None` (skipped).
+    CutText(Option<Vec<u8>>),
+}
+
 fn lost(e: std::io::Error) -> SessionError {
     SessionError::plugin(
         Status::UpstreamUnavailable,
@@ -112,50 +130,81 @@ impl Decoder {
         }
     }
 
-    /// Read and apply one server message.
+    /// Read and apply one server message (the fused form). Used by the
+    /// robustness tests; the session splits the header read (`read_message_head`)
+    /// from the rectangle apply so it can wait for the next message lock-free
+    /// and resample locally on a static desktop.
     pub async fn read_message<R: AsyncRead + Unpin>(
         &mut self,
         rd: &mut R,
         screen: &mut Screen,
     ) -> Result<Message, SessionError> {
-        let kind = rd.read_u8().await.map_err(lost)?;
-        match kind {
-            0 => {
-                let mut head = [0u8; 3];
-                rd.read_exact(&mut head).await.map_err(lost)?;
-                let count = u16::from_be_bytes([head[1], head[2]]);
+        match self.read_message_head(rd).await? {
+            Head::Update { count } => {
                 let mut resized = false;
                 for _ in 0..count {
                     resized |= self.read_rect(rd, screen).await?;
                 }
                 Ok(Message::Update { resized })
             }
+            Head::ColourMap => Ok(Message::ColourMap),
+            Head::Bell => Ok(Message::Bell),
+            Head::CutText(text) => Ok(Message::CutText(text)),
+        }
+    }
+
+    /// Read one server message's type byte and fixed header **without the
+    /// framebuffer lock and without touching the screen**. An `Update` returns
+    /// the rectangle count; the session then applies the rectangles one at a
+    /// time under the lock with the original validate-first decoder, so the
+    /// peak temporary memory stays at one rectangle's incremental workspace (a
+    /// Raw row, a Hextile tile) and never a whole update. The other message
+    /// types carry their small payloads here. Every size is bounds-checked
+    /// before any allocation.
+    pub(crate) async fn read_message_head<R: AsyncRead + Unpin>(
+        &mut self,
+        rd: &mut R,
+    ) -> Result<Head, SessionError> {
+        let kind = rd.read_u8().await.map_err(lost)?;
+        match kind {
+            0 => {
+                let mut head = [0u8; 3];
+                rd.read_exact(&mut head).await.map_err(lost)?;
+                let count = u16::from_be_bytes([head[1], head[2]]);
+                Ok(Head::Update { count })
+            }
             1 => {
                 let mut head = [0u8; 5];
                 rd.read_exact(&mut head).await.map_err(lost)?;
                 let n = usize::from(u16::from_be_bytes([head[3], head[4]]));
                 skip(rd, n * 6).await?;
-                Ok(Message::ColourMap)
+                Ok(Head::ColourMap)
             }
-            2 => Ok(Message::Bell),
+            2 => Ok(Head::Bell),
             3 => {
                 let mut head = [0u8; 7];
                 rd.read_exact(&mut head).await.map_err(lost)?;
                 let len = u32::from_be_bytes([head[3], head[4], head[5], head[6]]) as usize;
                 if len > MAX_CUT_TEXT {
                     skip(rd, len).await?;
-                    return Ok(Message::CutText(None));
+                    return Ok(Head::CutText(None));
                 }
                 let mut data = vec![0u8; len];
                 rd.read_exact(&mut data).await.map_err(lost)?;
-                Ok(Message::CutText(Some(data)))
+                Ok(Head::CutText(Some(data)))
             }
             other => Err(bad(format!("unsupported server message type {other}"))),
         }
     }
 
-    /// Returns `true` when the rectangle changed the desktop size.
-    async fn read_rect<R: AsyncRead + Unpin>(
+    /// Read and apply one rectangle with the original validate-first policy:
+    /// the region is bounds-checked against the live framebuffer **before** any
+    /// payload is read, then Raw streams row-by-row, Hextile tile-by-tile, and
+    /// Tight / ZRLE / CopyRect apply incrementally — so no whole-rectangle
+    /// buffer is ever allocated. Returns `true` when the rectangle changed the
+    /// desktop size. The session calls this under the framebuffer lock, one
+    /// rectangle at a time, for the duration of an update.
+    pub(crate) async fn read_rect<R: AsyncRead + Unpin>(
         &mut self,
         rd: &mut R,
         screen: &mut Screen,
@@ -946,4 +995,185 @@ pub fn checked_name_len(len: u32) -> Result<usize, SessionError> {
         return Err(bad("desktop name too long"));
     }
     Ok(len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::PixelFormat;
+    use crate::screen::{guard_global_budget, Screen};
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    const RED: [u8; 3] = [255, 0, 0];
+    const GREEN: [u8; 3] = [0, 255, 0];
+    const BLUE: [u8; 3] = [0, 0, 255];
+
+    /// A pixel in the client's requested format (32 bpp, memory order B, G, R, X).
+    fn px32(c: [u8; 3]) -> [u8; 4] {
+        [c[2], c[1], c[0], 0]
+    }
+
+    /// The body of a Raw rectangle: `w*h` pixels of one colour.
+    fn raw_body(color: [u8; 3], w: u16, h: u16) -> Vec<u8> {
+        let px = px32(color);
+        let mut body = Vec::with_capacity(w as usize * h as usize * 4);
+        for _ in 0..(w as usize * h as usize) {
+            body.extend_from_slice(&px);
+        }
+        body
+    }
+
+    /// One rectangle: a 12-byte header followed by its body.
+    fn rect(x: u16, y: u16, w: u16, h: u16, encoding: i32, body: &[u8]) -> Vec<u8> {
+        let mut r = Vec::new();
+        for v in [x, y, w, h] {
+            r.extend_from_slice(&v.to_be_bytes());
+        }
+        r.extend_from_slice(&encoding.to_be_bytes());
+        r.extend_from_slice(body);
+        r
+    }
+
+    /// A FramebufferUpdate message wrapping the given rectangles.
+    fn update(rects: &[Vec<u8>]) -> Vec<u8> {
+        let mut m = vec![0, 0];
+        m.extend_from_slice(&(rects.len() as u16).to_be_bytes());
+        for r in rects {
+            m.extend_from_slice(r);
+        }
+        m
+    }
+
+    /// An in-memory [`AsyncRead`] that records how many bytes were consumed, so
+    /// a test can prove the decoder validates before it reads a payload.
+    struct TrackingReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> TrackingReader<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            Self { data, pos: 0 }
+        }
+    }
+
+    impl AsyncRead for TrackingReader<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let this = &mut *self;
+            let remaining = &this.data[this.pos..];
+            let n = remaining.len().min(buf.remaining());
+            buf.put_slice(&remaining[..n]);
+            this.pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// The update head consumes only the 4-byte message header (type, padding,
+    /// count) — never any rectangle payload. The session learns the rectangle
+    /// count without the framebuffer lock and without buffering the update.
+    #[tokio::test]
+    async fn update_head_buffers_no_rectangle_payload() {
+        let fmt = PixelFormat::rgb32(false);
+        let bytes = update(&[
+            rect(0, 0, 4, 4, ENC_RAW, &raw_body(RED, 4, 4)),
+            rect(8, 0, 4, 4, ENC_RAW, &raw_body(GREEN, 4, 4)),
+        ]);
+        let mut decoder = Decoder::new(fmt);
+        let mut rd = TrackingReader::new(&bytes);
+        let head = decoder.read_message_head(&mut rd).await.unwrap();
+        assert!(matches!(head, Head::Update { count: 2 }));
+        // 1 byte (type) + 3 bytes (padding + count); no rectangle payload read.
+        assert_eq!(rd.pos, 4, "the head must not read any rectangle payload");
+    }
+
+    /// `read_rect` bounds-checks the region against the live framebuffer
+    /// **before** it reads any payload: a rectangle declaring a 5120x2880 Raw
+    /// payload (a ~56 MiB allocation) outside a 64x16 desktop is refused as a
+    /// validation error, not by reading (and allocating) the payload first. The
+    /// reader stops at the 12-byte rectangle header — the payload is never read.
+    #[tokio::test]
+    async fn read_rect_validates_before_reading_the_payload() {
+        let fmt = PixelFormat::rgb32(false);
+        // The budget guard is scoped to the synchronous `Screen::new` and
+        // dropped before the first await.
+        let mut screen = {
+            let _guard = guard_global_budget();
+            Screen::new(64, 16).unwrap()
+        };
+        let mut decoder = Decoder::new(fmt);
+        // Update header (count=1) + a Raw rectangle header declaring 5120x2880
+        // but lying outside the 64x16 screen; no payload bytes follow.
+        let mut bytes = vec![0, 0];
+        bytes.extend_from_slice(&1u16.to_be_bytes());
+        bytes.extend_from_slice(&rect(0, 0, 5120, 2880, ENC_RAW, &[]));
+        let mut rd = TrackingReader::new(&bytes);
+        let count = match decoder.read_message_head(&mut rd).await.unwrap() {
+            Head::Update { count } => count,
+            _ => panic!("expected an update"),
+        };
+        assert_eq!(count, 1);
+        let err = decoder.read_rect(&mut rd, &mut screen).await.unwrap_err();
+        // A validation error (region outside the framebuffer), NOT a connection
+        // error from reading a missing payload: the region check ran first.
+        let SessionError::Plugin { message, .. } = err else {
+            panic!("expected a plugin validation error, got {err:?}");
+        };
+        assert!(message.contains("outside"), "{message}");
+        // Only the 4-byte message header + 12-byte rectangle header were read;
+        // the ~56 MiB payload was never touched.
+        assert_eq!(
+            rd.pos,
+            4 + 12,
+            "the payload must not be read before validation"
+        );
+    }
+
+    /// A segmented multi-rectangle update (the normal production shape) decodes
+    /// through the fused validate-first path and paints every rectangle exactly.
+    #[tokio::test]
+    async fn multi_rectangle_update_paints_each_rectangle() {
+        let fmt = PixelFormat::rgb32(false);
+        let bytes = update(&[
+            rect(0, 0, 4, 4, ENC_RAW, &raw_body(RED, 4, 4)),
+            rect(8, 0, 4, 4, ENC_RAW, &raw_body(GREEN, 4, 4)),
+            rect(16, 0, 4, 4, ENC_RAW, &raw_body(BLUE, 4, 4)),
+        ]);
+        let mut screen = {
+            let _guard = guard_global_budget();
+            Screen::new(64, 16).unwrap()
+        };
+        let mut decoder = Decoder::new(fmt);
+        let mut rd = &bytes[..];
+        let msg = decoder.read_message(&mut rd, &mut screen).await.unwrap();
+        assert!(matches!(msg, Message::Update { resized: false }));
+        assert_eq!(screen.display.pixel(0, 0), Some([255, 0, 0, 255]));
+        assert_eq!(screen.display.pixel(8, 0), Some([0, 255, 0, 255]));
+        assert_eq!(screen.display.pixel(16, 0), Some([0, 0, 255, 255]));
+        // A rectangle outside the framebuffer is still refused mid-update: the
+        // first rectangle is valid, the second (60+8 > 64) lies outside.
+        let bad = update(&[
+            rect(0, 0, 4, 4, ENC_RAW, &raw_body(RED, 4, 4)),
+            rect(60, 0, 8, 8, ENC_RAW, &raw_body(GREEN, 8, 8)),
+        ]);
+        let mut screen2 = {
+            let _guard = guard_global_budget();
+            Screen::new(64, 16).unwrap()
+        };
+        let mut decoder2 = Decoder::new(fmt);
+        let mut rd2 = &bad[..];
+        let err = decoder2
+            .read_message(&mut rd2, &mut screen2)
+            .await
+            .unwrap_err();
+        let SessionError::Plugin { message, .. } = err else {
+            panic!("expected a plugin validation error, got {err:?}");
+        };
+        assert!(message.contains("outside"), "{message}");
+    }
 }

@@ -186,6 +186,12 @@ location / {
 
 WebRTC 媒體路徑（RDP 的 H.264）預設啟用，但 ICE host candidate 是伺服器位址；經只轉送 TCP/HTTPS 的 reverse proxy（NPM）從網際網路連線時，瀏覽器到不了該 candidate，需要 `CRACAMOLE_TURN_*` 設定的 TURN 中繼才能穿透。TURN 帳密有值而 URL 為空時只會記警告（TURN 停用）；URL 有值而帳密不全、或 URL 缺少 `turn:`／`turns:` scheme 時啟動失敗並指出變數名稱。Web VNC 工作階段直接走傳統 WebSocket：瀏覽器不送 `?webrtc=1`、不建立 VNC 媒體或 signaling，也不因 ICE 回退重握 RFB；伺服端並對已存或舊客戶端帶 `webrtc=1` 的 VNC upgrade 做協定級 gate（忽略該參數、signaling 拒絕），既有 traditional-first-frame 取消機制保留給 RDP。底層 VNC／H.264 實驗支援（proto-vnc 媒體通道、MaxFS 釘選決定）保留，不改全站 WebRTC 開關，也不影響 RDP WebRTC 或 SSH／Telnet。
 
+**VNC 傳輸品質上限**：Web VNC 工作階段在狀態列提供「傳輸品質」下拉（自動／1440p／1080p），限制瀏覽器收到的畫面解析度。伺服器（`proto-vnc`）硬封頂 2560×1440（「最高 2K」，直式交換長短邊、永不放大來源），Web 工作階段一律不收到 4K 或原生 5K；原生 RFB、macOS 螢幕共享與未協商 `vscale` 能力的舊客戶端維持原樣。上限自協商首幀即嚴格生效：handshake 以最佳化尺寸預先種籽 `auto` 請求，首個 RFB update 到達即套用上限制，不待 CONNECTED 後才送的控制指令；圖形記憶體額度不足時降級到較小有界尺寸、保留可呈現安全畫面或明確拒絕，絕不默默送超限原生圖。指標座標以客戶端實際顯示幾何（`vsgeom` 確認）映射，關閉縮放切換期間的指針錯位；靜態畫面上的品質切換就地重採樣已解碼 framebuffer，不向 Mac 額外請求全更新。此屬傳輸品質，與「適合視窗／原始大小」CSS 顯示模式正交（後者只縮放已收到的 canvas）。真實瀏覽器與 macOS 實機驗收尚待進行（見「測試與驗證」）。
+
+**VNC 3 Mbps 省流量模式**：Web VNC 工作階段在狀態列提供「省流量」開關（預設關閉），啟用後把 session 流向瀏覽器的**影像 WebSocket 位元組**（每個二進位影像幀的完整 wire 長度：17 位元組二進位框架標頭＋PNG／JPEG 編碼載位元組，即 `payload_len`，正是 web bridge 送出的單一 WebSocket 二進位訊息）限制在十進位 3 Mbps（375,000 B/s）。**計入**的位元組是影像幀 wire 位元組（17 位元組二進位框架標頭＋編碼載位元組）；**不計入**：保留的文字通道（base64，明確保留為未整形路徑）、Guacamole 控制指令框架、WebSocket／TCP／TLS 傳輸開銷，以及雙向控制流量（`sync`／ack、`size`、`copy`、`vscale`、`vsgeom`、`bwcap`、剪貼簿、輸入事件）。實作為令牌桶：以 375,000 B/s 補充、最多持有 93,750 B（250 ms 暴衝視窗）；flush 只在至少 32,768 B（tile 目標，高於最壞情況單列 tile 約 21 KB）可用時執行，確保每次嘗試至少發出一個 tile——大首幀以封頂速率逐 tile 串流而非無界等待單一額度，延遲期間送出的更新合併進 framebuffer（下一個 tile 編碼目前真相，中間狀態合併而非累積），任何承諾的像素都不丟棄，且 `sync`、顯示、重連線語意與鍵／鼠／取消期限全部保留（預算等待是 message-loop future 內的 sleep，`run_established` 的 select 取消分支永遠可中斷它）。此模式只走二進位框架通道：未協商 `bwcap` 能力、或走文字通道（明確保留的未整形路徑）的 session 維持原樣（後者若協商了 `bwcap` 會記警告）；不影響 Mac→server 傳輸、RDP／終端機，也不影響舊客戶端。它與上段「傳輸品質上限」（解析度）正交，兩者可獨立開關，解析度選項不變（最高 1440p）。代價：首幀串流延遲（tile 以封頂速率送出）、幾列分組 tile 編碼的 CPU（每個 tile 只編碼一次，DeferredTile 快取避免重複編碼），v1 不做品質降級（tile＋有界等待已足夠）。**驗證**：in-process 合成 RFB 框架量測位元組速率（大首幀、持續更新封頂、靜態桌面去重為零流量、ACK／取消、文字通道保留），如「測試與驗證」所述；真實瀏覽器與 macOS 實機驗收尚待進行。
+
+**Gateway egress 整形與有界背壓**：「省流量」上限在 gateway→browser WebSocket 寫手的真實提交邊界還有一個獨立的 gateway 令牌桶（`cracamole-web` `GatewayEgressShaper`）：速率與暴衝與 producer bucket 相同（375,000 B/s、93,750 B），但計的是寫手實際提交的完整 framing 位元組（單一 binary 影像訊息的 `payload_len`），且在同一 poll 內先等底層 readiness Ready、再讀當下 bwcap 模式、足額才提交（無 await 空隙），所以即使 producer 在寫手看到第一個 `bwcap on` 之前就送了幀，gateway 仍在真實提交邊界 enforce 上限；暫停的寫入不預存額度，恢復時不會把舊credit與新暴衝疊成超限。gateway→browser 的 egress FIFO 為需求驅動（單槽）：browser 瞬時慢時 gateway 停止讀取 backend（背壓），合法突發絕不被誤判為停滯而斷線；控制指令、取消、shutdown 與 expiry 分支永遠獨立服務；FIFO 瞬時滿載時 keepalive 回覆丟棄（browser 會再 ping），不誤斷隧道。backend 控制寫入另有獨立的 5 秒 I/O deadline，與限速等待明確區分（限速等待只對取消／shutdown／expiry 回應）；部分寫入的指令只結束、不重送。**計量分離**：producer bucket（`proto-vnc`）量測 session→daemon 的影像位元組，gateway bucket（`cracamole-web`）量測 daemon→browser 的 framing WebSocket 位元組，兩個獨立令牌桶、不共用額度；兩者目前都只有 in-process／loopback 合成量測，**真實瀏覽器與 macOS 實機驗收尚待進行**。
+
 TURN relay 預設不啟動。若要使用內附的 coturn 服務，請以 `docker/turnserver.conf` 為範本建立自己的設定，先更換範例帳密，再將設定放在主機 `/etc/cracamole/turnserver.conf`（或用 `CRACAMOLE_TURN_CONFIG` 指定其他路徑），啟動 Compose 時加上 `--profile turn`。
 
 ### 硬體編碼（VA-API，僅 Linux）
@@ -248,14 +254,14 @@ docker compose -p cracamole-e2e -f docker/compose.e2e.yml down -v
 - 使用遠端 Docker 主機：`scripts/e2e_remote.sh user@docker-host`；RDP 快速迴圈 `scripts/rdp_dev.sh`；VNC 互通 `scripts/vnc_dev.sh`；文字編碼 `scripts/text_dev.sh`。
 - 部分整合測試需要 `ssh-keygen`、`sh` 或 CJK 字型，缺少時會自動跳過；檢視結果請區分「通過」與「略過」。
 - 相容性：`web/vendor/` 為唯讀的上游 `guacamole-common-js`（`python scripts/vendor_guacamole.py` 重建）；C 版 guacd 參數差分測試見 `tests/oracle/`；模糊測試見 [`fuzz/`](fuzz/README.md)。
-- **VNC**：ARD 驗證以獨立實作向量與模擬伺服器交叉核對，**尚未在真實 macOS 驗證**；VNC 密碼、ZRLE 與縮放已對真實 TigerVNC 驗證；Tight 編碼（Fill／Basic（含 Palette／Gradient 過濾器）／JPEG）依 Tight 規格 §1.7.6.7 實作並經 mock 伺服器完整管線單元測試，**實機互通尚未驗證**。連 Mac 需開啟「系統設定 > 一般 > 共享 > 螢幕共享」，中文剪貼簿請將「剪貼簿文字編碼」設為 UTF-8。
+- **VNC**：ARD 驗證以獨立實作向量與模擬伺服器交叉核對，**尚未在真實 macOS 驗證**；VNC 密碼、ZRLE 與縮放已對真實 TigerVNC 驗證；Tight 編碼（Fill／Basic（含 Palette／Gradient 過濾器）／JPEG）依 Tight 規格 §1.7.6.7 實作並經 mock 伺服器完整管線單元測試，**實機互通尚未驗證**。Web VNC 傳輸品質上限（2560×1440）已以 in-process 合成 5K Display 量測固定內容wire bytes與同步編碼耗時（native 僅內部基準，含 5K→1440p／1080p 與局部更新；`cargo bench -p proto-vnc --bench transport_scale`），**真實瀏覽器與 macOS 實機尚未驗收**。3 Mbps 省流量模式（位元組速率上限）已以 in-process 合成 RFB 框架量測：大首幀逐 tile 串流、持續更新封頂、靜態桌面去重為零流量、ACK／取消與文字通道保留（`proto-vnc` 測試 s_13–s_29，位元組速率視窗／暴衝如實列出；s_20–s_29 涵蓋早期 RFB 請求收斂、批次 sync、web 路徑首批提交、沉默客戶端 ACK 上限、drain 中局部更新／toggle 交錯、協商 saver 有界 tile 與 off→on 轉換不超限），**真實瀏覽器與 macOS 實機尚未驗收**。Gateway 端（`cracamole-web`）已以 in-process／loopback 合成量測：需求驅動 FIFO 在分支競爭下不丟單元（image／size／sync／disconnect 依序抵達）、300 則合法 legacy 突發全數依序到達、shaped bucket 飽和時鍵／鼠／ack／toggle 與 ping 不斷線且幀依序抵達、部分寫入只結束不重送、cancel／shutdown／expiry 及時中止 backend 寫入、5 秒 I/O deadline 與限速等待分離、提交滑窗不超過 burst＋rate×window（`cracamole-web` `tunnel.rs` 單元測試與 `web_cases.rs` 整合測試），**真實瀏覽器與 macOS 實機尚未驗收**。連 Mac 需開啟「系統設定 > 一般 > 共享 > 螢幕共享」，中文剪貼簿請將「剪貼簿文字編碼」設為 UTF-8。
 - **文字編碼**：SSH／Telnet 預設 UTF-8，舊系統可手動選 Big5、GBK、Shift_JIS 等，不自動猜測；RDP 使用 Unicode，不受此設定影響。複雜文字塑形、雙向文字與實機 IME 尚未完整驗收。
 
 ## 範圍與路線
 
 | 類別 | 已實作 | 尚未納入 |
 |---|---|---|
-| 協定 | SSH、Telnet、RDP（NLA/TLS、動態縮放）、VNC（ARD、Tight/ZRLE/Hextile/CopyRect/Raw、客戶端縮放：適合視窗／原始大小） | VNC 遠端游標、Kubernetes、Serial、SFTP、RDP 音訊／磁碟機／RemoteApp |
+| 協定 | SSH、Telnet、RDP（NLA/TLS、動態縮放）、VNC（ARD、Tight/ZRLE/Hextile/CopyRect/Raw、客戶端縮放：適合視窗／原始大小、傳輸品質上限 2560×1440） | VNC 遠端游標、Kubernetes、Serial、SFTP、RDP 音訊／磁碟機／RemoteApp |
 | 管理 | 單一管理員、限流、同源檢查、受信任代理 | 多使用者、RBAC、OIDC／LDAP、靜態加密 |
 | 介面 | 亮暗主題、最大化畫面、桌面適合視窗／原始大小切換、覆蓋式連線庫、群組與常駐狀態、行動端輔助鍵 | 多分頁工作階段、錄影回放、共享連線 |
 
