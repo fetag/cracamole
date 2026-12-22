@@ -5,5 +5,5 @@ COPY vnc.sh /vnc.sh
 RUN chmod +x /vnc.sh && adduser -D tester
 USER tester
 ENV VNC_PASSWORD=fixture1
-EXPOSE 5901 5902
+EXPOSE 5901 5902 5903
 ENTRYPOINT ["/vnc.sh"]

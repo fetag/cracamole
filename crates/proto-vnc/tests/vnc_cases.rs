@@ -1399,3 +1399,160 @@ async fn vnc_p_04_due_tail_sync_is_not_starved_by_a_sustained_client_input_burst
     );
     server.await.unwrap();
 }
+
+// ---------------------------------------------------------------------------------------------
+// Phase 3 (5K support): native 5K desktops through the production path
+// ---------------------------------------------------------------------------------------------
+
+/// Tests that hold a 5K-class render budget serialise on this lock: each 5K
+/// session holds 115,200 KiB of the 256 MiB shared budget, and the suite's
+/// other screens must not stack on top of two concurrent 5K allocations.
+/// Each guarded test also awaits its session's end before the guard drops, so
+/// the permit is genuinely back in the pool before the next test acquires.
+static BIG_SCREEN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A 64x64 Raw rectangle body in the client's pixel format.
+fn corner_body(color: [u8; 3]) -> Vec<u8> {
+    px32(color)
+        .iter()
+        .cycle()
+        .take(64 * 64 * 4)
+        .copied()
+        .collect()
+}
+
+/// 5120x2880 in the wire's u16 big-endian pairs (the initial request's dims).
+const W5K: [u8; 2] = [0x14, 0x00];
+const H5K: [u8; 2] = [0x0b, 0x40];
+
+/// Pump until the predicate holds, with a window sized for the full-desktop
+/// PNG of a 5K framebuffer (the initial flush re-encodes the whole screen).
+async fn pump_until_5k(rig: &mut Rig, what: &str, f: impl Fn(&Rig) -> bool) {
+    for _ in 0..60 {
+        rig.pump(250).await;
+        if f(rig) {
+            return;
+        }
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+/// The acceptance geometry: a 5K desktop paints at full size through the
+/// production path (RFB decode -> Display -> flush -> replayed pixels), with
+/// every corner pixel exact.
+#[tokio::test]
+async fn vnc_5k_01_native_5k_desktop_paints_at_full_size() {
+    let _guard = BIG_SCREEN.lock().await;
+    let (port, server) = mock(|mut s| async move {
+        open_none(&mut s, 5120, 2880).await;
+        let (_, _, request) = read_setup(&mut s).await;
+        assert_eq!(
+            request,
+            [3, 0, 0, 0, 0, 0, W5K[0], W5K[1], H5K[0], H5K[1]],
+            "full initial request at 5120x2880"
+        );
+        s.write_all(&update(&[
+            rect(0, 0, 64, 64, 0, &corner_body(RED)),
+            rect(5120 - 64, 0, 64, 64, 0, &corner_body(GREEN)),
+            rect(0, 2880 - 64, 64, 64, 0, &corner_body(BLUE)),
+            rect(5120 - 64, 2880 - 64, 64, 64, 0, &corner_body(WHITE)),
+        ]))
+        .await
+        .unwrap();
+        read_client_message(&mut s).await;
+    })
+    .await;
+    let mut rig = connect(port, &[]).await;
+    pump_until_5k(&mut rig, "5K corners painted", |r| {
+        r.replay.size(0) == (5120, 2880)
+            && r.pixel(0, 0) == RED
+            && r.pixel(5119, 0) == GREEN
+            && r.pixel(0, 2879) == BLUE
+            && r.pixel(5119, 2879) == WHITE
+    })
+    .await;
+    server.await.unwrap();
+    // End the session and wait for the plugin to drop its Screen, so the
+    // budget permit is back before the next guarded test runs.
+    let _ = rig.session.await;
+}
+
+/// Geometries over the VNC budget are refused before any allocation: the
+/// field-observed 5120x4792 Mac desktop (pixel cap), an over-cap side, and
+/// the smallest over-cap total (5120x3277 = 16,778,240 > 2^24 pixels). The
+/// client-facing instruction is the standard plugin-error abort ("Aborted.
+/// See logs.", as vnc_h_03 asserts); the geometry and reason go to the server
+/// log (covered by the screen.rs unit tests).
+#[tokio::test]
+async fn vnc_5k_02_sizes_over_the_5k_budget_are_refused() {
+    for (w, h) in [(5120u16, 4792u16), (6016, 3384), (5120, 3277)] {
+        let (port, _server) = mock(move |mut s| async move {
+            open_none(&mut s, w, h).await;
+            let _ = s.read_u8().await;
+        })
+        .await;
+        let mut rig = connect(port, &[]).await;
+        let (status, message) = rig.expect_error().await;
+        assert_eq!(status, 0x0203, "{w}x{h}: {message}");
+    }
+}
+
+/// A server-initiated DesktopSize resize into 5K works end to end: the screen
+/// releases its old budget permit, takes the new one, and the client gets the
+/// resized desktop with exact corner pixels.
+#[tokio::test]
+async fn vnc_5k_03_desktop_size_resize_reaches_5k() {
+    let _guard = BIG_SCREEN.lock().await;
+    let (port, server) = mock(|mut s| async move {
+        open_none(&mut s, 16, 16).await;
+        read_setup(&mut s).await;
+        // DesktopSize message: x = reason, w/h = the new desktop, no body.
+        s.write_all(&update(&[rect(0, 0, 5120, 2880, -223, &[])]))
+            .await
+            .unwrap();
+        // The client must request the whole new desktop, non-incrementally.
+        let next = read_client_message(&mut s).await;
+        assert_eq!(next, [3, 0, 0, 0, 0, 0, W5K[0], W5K[1], H5K[0], H5K[1]]);
+        s.write_all(&update(&[rect(
+            5120 - 64,
+            2880 - 64,
+            64,
+            64,
+            0,
+            &corner_body(RED),
+        )]))
+        .await
+        .unwrap();
+        read_client_message(&mut s).await;
+    })
+    .await;
+    let mut rig = connect(port, &[]).await;
+    pump_until_5k(&mut rig, "resized to 5K", |r| {
+        r.replay.size(0) == (5120, 2880) && r.pixel(5119, 2879) == RED
+    })
+    .await;
+    server.await.unwrap();
+    let _ = rig.session.await;
+}
+
+/// A resize beyond the budget ends the session with an explicit error (the
+/// screen keeps its last usable size); 5120x3277 is one pixel row over the
+/// total cap while its side is legal, so only the pixel budget catches it.
+/// As vnc_5k_02: the client sees the standard abort, the reason stays in the
+/// server log.
+#[tokio::test]
+async fn vnc_5k_04_oversized_resize_is_refused_with_an_error() {
+    for (w, h) in [(6016u16, 3384u16), (5120, 3277)] {
+        let (port, _server) = mock(move |mut s| async move {
+            open_none(&mut s, 64, 48).await;
+            read_setup(&mut s).await;
+            s.write_all(&update(&[rect(0, 0, w, h, -223, &[])]))
+                .await
+                .unwrap();
+        })
+        .await;
+        let mut rig = connect(port, &[]).await;
+        let (status, message) = rig.expect_error().await;
+        assert_eq!(status, 0x0203, "{w}x{h}: {message}");
+    }
+}

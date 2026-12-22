@@ -1,9 +1,11 @@
-// WebRTC media path (Phase 3 Stage 0e, extended to VNC in D-15): once the
-// tunnel is connected, negotiate a receive-only H.264 peer connection against
-// the daemon signaling endpoint. The decoded stream renders through the
-// video view (video-view.js), which lays it out fitted to the mount. The
-// caller (guac.js) only attempts this for RDP and VNC — the plugins that
-// deliver encoded frames over the media channel.
+// WebRTC media path (Phase 3 Stage 0e): once the tunnel is connected,
+// negotiate a receive-only H.264 peer connection against the daemon
+// signaling endpoint. The decoded stream renders through the video view
+// (video-view.js), which lays it out with the shared display fit. The
+// caller (guac.js) only attempts this for RDP — since the VNC
+// direct-WebSocket change, VNC sessions run on the classic path by design
+// (the browser never asks, and the server gates a stale `?webrtc=1` VNC
+// upgrade back to classic).
 //
 // Signaling is non-trickle, matching the server: the browser waits for ICE
 // gathering to finish, posts the complete offer to
@@ -11,10 +13,13 @@
 // timeout, error normalisation, per web/GUIDELINES.md §4.5) and applies the
 // answer, which already carries every host candidate. Any failure (no
 // RTCPeerConnection, signaling error, ICE failure, or the overall 8-second
-// budget without a connected peer and a video track) calls onFail(), because a
-// `?webrtc=1` tunnel delivers H.264 over the media channel only — the classic
-// canvas would stay blank, so the session layer must reopen the tunnel
-// without `?webrtc=1`.
+// budget without a connected peer and a video track) calls onFail() — but
+// only while the session is still waiting on the media path: a session
+// that delivers classic frames over the tunnel itself (e.g. an RDP session
+// over a backend with no media channel) cancels the pending attempt through
+// cancelForClassic() instead — no onFail(), no reopen, the working canvas is
+// kept. onFail()'s reopen-without-webrtc remains the remedy for genuine
+// negotiation failures on sessions that never reached the canvas.
 
 import { api } from '../api.js';
 import { createVideoView } from './video-view.js';
@@ -73,12 +78,16 @@ export function parseAnswer(payload) {
  * @param {object} options
  * @param {string} options.connectionId
  * @param {HTMLElement} options.mount  element that receives the <video>
+ * @param {() => string} [options.getFitMode]  the session's current display
+ *     mode for the shared video fit ('fit' | 'actual' | 'shrink')
  * @param {() => void} options.onFail  negotiation failed; reopen without webrtc
  * @param {(video:HTMLVideoElement) => void} options.onReady  the stream renders
- * @returns {{stop: () => void}}  stop() closes the peer connection and removes
- *     the video; safe to call multiple times and after settle
+ * @returns {{stop: () => void, refit: () => void}}  stop() closes the peer
+ *     connection and removes the video; refit() re-lays the video out with
+ *     the current display mode; both are safe to call multiple times and
+ *     after settle
  */
-export function startWebRTC({ connectionId, tunnelId, mount, onFail, onReady }) {
+export function startWebRTC({ connectionId, tunnelId, mount, getFitMode, onFail, onReady }) {
   let stopped = false;
   let settled = false;
   let pc = null;
@@ -86,9 +95,10 @@ export function startWebRTC({ connectionId, tunnelId, mount, onFail, onReady }) 
   let gatheringCleanup = null;
   let trackReceived = false;
 
-  // The video view lays the stream out fitted to the mount and reports every
-  // layout attempt back through ready().
-  const view = createVideoView(mount, () => ready());
+  // The video view lays the stream out with the shared display fit (the
+  // session's current mode) and reports every layout attempt back through
+  // ready().
+  const view = createVideoView(mount, () => ready(), getFitMode);
 
   const clearTimer = () => {
     if (timer !== null) {
@@ -218,5 +228,25 @@ export function startWebRTC({ connectionId, tunnelId, mount, onFail, onReady }) 
 
   timer = window.setTimeout(fail, OFFER_TIMEOUT_MS);
   negotiate();
-  return { stop };
+  return {
+    stop,
+    // Re-lay the video out with the session's current display mode (the
+    // 適合視窗/原始大小 toggle). Safe at any point: layout() no-ops before
+    // attach and after dispose.
+    refit: () => view.refit(),
+    // Cancel a *pending* attempt because the session is already displaying
+    // on the classic path of this tunnel (a binary frame or a text image
+    // band reached the canvas — e.g. an RDP session over a backend with no
+    // media channel). Tears down the peer connection, the offer-budget timer
+    // and the video view WITHOUT calling onFail(): the caller must not reopen
+    // the session — a teardown would interrupt a displayable session, which
+    // the acceptance criteria forbid. A settled attempt (the video is the
+    // visual) is left alone; a late-arriving frame after this point is a
+    // no-op (stopped), and an in-flight negotiation winds down through its
+    // own stopped/settled guards.
+    cancelForClassic() {
+      if (stopped || settled) return;
+      stop();
+    },
+  };
 }

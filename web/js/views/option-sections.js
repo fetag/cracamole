@@ -92,7 +92,7 @@ export const OPTION_SECTIONS = [
     id: 'vnc-display',
     title: 'VNC 畫面與剪貼簿',
     protocols: ['vnc'],
-    hint: '遠端桌面的大小由 Mac 或 VNC 伺服器決定，瀏覽器會自動縮放顯示。單邊超過 4096 像素的螢幕需先調低解析度。',
+    hint: '遠端桌面的大小由 Mac 或 VNC 伺服器決定，瀏覽器預設以「適合視窗」等比例縮放顯示（可於狀態列切換「原始大小」1:1）。原生 5K（5120×2880，含旋轉）可直接使用；單邊超過 5120 像素或總像素超出預算的螢幕需先調低解析度。',
     fields: [
       {
         name: 'color-depth',

@@ -13,8 +13,8 @@ ssh "$HOST" "rm -rf $DIR && mkdir -p $DIR"
 tar -C tests/vnc -c Dockerfile vnc.sh | ssh "$HOST" "tar -x --no-same-owner -C $DIR"
 ssh "$HOST" "cd $DIR && docker build -q -t $NAME . >/dev/null && docker rm -f $NAME >/dev/null 2>&1; \
   docker run -d --name $NAME --memory 384m --pids-limit 200 \
-  -p 127.0.0.1:15901:5901 -p 127.0.0.1:15902:5902 $NAME >/dev/null"
-ssh -o ExitOnForwardFailure=yes -N -L 15901:127.0.0.1:15901 -L 15902:127.0.0.1:15902 "$HOST" & TUNNEL=$!
+  -p 127.0.0.1:15901:5901 -p 127.0.0.1:15902:5902 -p 127.0.0.1:15903:5903 $NAME >/dev/null"
+ssh -o ExitOnForwardFailure=yes -N -L 15901:127.0.0.1:15901 -L 15902:127.0.0.1:15902 -L 15903:127.0.0.1:15903 "$HOST" & TUNNEL=$!
 export CARGO_INCREMENTAL=0
 cargo build -p cracamole-web
 DATA=$(mktemp -d)
@@ -26,4 +26,5 @@ export CRACAMOLE_VNC_RESIZE_CMD="ssh -o BatchMode=yes $HOST docker exec $NAME sh
 cargo test -p proto-vnc --test live_vnc -- --ignored --test-threads=1
 cd tests/e2e
 CRACAMOLE_URL=http://127.0.0.1:18081/ CRACAMOLE_VNC_HOST=127.0.0.1 CRACAMOLE_VNC_PORT=15901 \
+  CRACAMOLE_VNC_1080P_PORT=15903 \
   npx playwright test vnc.spec.js "$@"

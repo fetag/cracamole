@@ -612,3 +612,111 @@ fn img_uses_over_not_src_so_partial_updates_cannot_clear_the_layer() {
     let img = out.iter().find(|i| i.opcode == "img").unwrap();
     assert_eq!(img.args[1], "14");
 }
+
+// ---- DP-5K (Phase 3: VNC native 5K support) ----
+
+#[test]
+fn display_with_a_caller_cap_keeps_5k_and_the_default_stays_at_4096() {
+    // The default constructor is the RDP/terminal/SSH backstop and must not
+    // move: 5120-wide sizes still clamp to 4096 per side.
+    let d = Display::new(5120, 2880);
+    assert_eq!(d.size(), (4096, 2880), "the default clamp is unchanged");
+    let d = Display::new(6016, 3384);
+    assert_eq!(d.size(), (4096, 3384));
+    // A caller-specific cap (proto-vnc's screen budget) reaches 5K unclipped.
+    let d = Display::new_with_max_dimension(5120, 2880, 5120);
+    assert_eq!(d.size(), (5120, 2880));
+    // The stored cap clamps resize too — a mechanical backstop; the caller's
+    // policy rejects oversized geometries before they ever get here.
+    let mut d = Display::new_with_max_dimension(64, 48, 5120);
+    d.resize(6000, 100);
+    assert_eq!(d.size(), (5120, 100));
+    let mut d = Display::new(64, 48);
+    d.resize(6000, 100);
+    assert_eq!(d.size(), (4096, 100));
+}
+
+#[test]
+fn display_5k_corners_survive_a_rotation_resize() {
+    // Rotating a 5K desktop (5120x2880 -> 2880x5120, same pixel count): the
+    // overlapping region keeps its content, everything else reads black.
+    let mut d = Display::new_with_max_dimension(5120, 2880, 5120);
+    d.fill_rect(Rect::new(0, 0, 64, 64), [255, 0, 0, 255]);
+    d.fill_rect(Rect::new(5056, 2816, 64, 64), [0, 255, 0, 255]);
+    d.resize(2880, 5120);
+    assert_eq!(d.size(), (2880, 5120));
+    let fb = d.framebuffer();
+    let px = |x: u32, y: u32| {
+        let o = ((y * 2880 + x) * 4) as usize;
+        [fb[o], fb[o + 1], fb[o + 2], fb[o + 3]]
+    };
+    assert_eq!(px(0, 0), [255, 0, 0, 255], "the overlapping corner is kept");
+    assert_eq!(px(63, 63), [255, 0, 0, 255]);
+    assert_eq!(px(100, 100), [0, 0, 0, 0], "untouched overlap reads black");
+    // The old bottom-right corner falls outside the 2880x2880 overlap.
+    assert_eq!(px(2879, 2879), [0, 0, 0, 0]);
+    // The new region (rows >= 2880) starts black.
+    assert_eq!(px(0, 3000), [0, 0, 0, 0]);
+}
+
+#[test]
+fn display_5k_full_desktop_band_stays_under_the_wire_limit() {
+    // guac-protocol's MAX_BINARY_FRAME_BYTES (68 MiB) was sized for the
+    // historical 4096x4096 = 2^24-pixel worst-case band. VNC's 5K policy
+    // keeps every band inside 2^24 pixels, so the invariant must hold
+    // unchanged at 5120x2880: flush a full desktop of per-pixel noise (the
+    // worst case for a lossless encoder) on the binary channel and check the
+    // wire size.
+    let mut d = Display::new_with_max_dimension(5120, 2880, 5120);
+    // Per-pixel splitmix64 noise — the worst case for a lossless encoder
+    // (the png crate's adaptive filter cannot help on uniform-random data,
+    // and a constant-per-row pattern would compress away under the None
+    // filter and prove nothing).
+    let mut state = 0x1234_5678_9ABC_DEFEu64;
+    let mut row = vec![0u8; 5120 * 4];
+    for y in 0..2880 {
+        for chunk in row.as_chunks_mut::<4>().0 {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            chunk[0] = ((z >> 24) & 0xff) as u8;
+            chunk[1] = ((z >> 16) & 0xff) as u8;
+            chunk[2] = ((z >> 8) & 0xff) as u8;
+        }
+        // put_row_raw forces alpha to 255 (the framebuffer is opaque).
+        d.put_row_raw(0, y, &row);
+    }
+    d.mark_dirty(Rect::new(0, 0, 5120, 2880));
+    let items = d.flush_binary();
+    let frames: Vec<_> = items
+        .iter()
+        .filter_map(|i| match i {
+            FlushItem::Frame(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        frames.len(),
+        1,
+        "the fully dirty desktop merges into one band"
+    );
+    let f = frames[0];
+    assert_eq!((f.x, f.y), (0, 0));
+    assert_eq!(f.mime, guac_protocol::Mime::Png, "lossless by default");
+    assert!(
+        f.data.len() < guac_protocol::MAX_BINARY_FRAME_BYTES,
+        "the 5K full-desktop band is {} bytes, over the {}-byte wire limit",
+        f.data.len(),
+        guac_protocol::MAX_BINARY_FRAME_BYTES
+    );
+    // The pattern must actually be near-incompressible, or this test would
+    // prove nothing: raw RGBA is 5120*2880*4 = 56.25 MiB, so a PNG that
+    // compressed far below that would not exercise the bound.
+    assert!(
+        f.data.len() > 30 * 1024 * 1024,
+        "the noise band compressed to {} bytes — the pattern is not a worst case",
+        f.data.len()
+    );
+}

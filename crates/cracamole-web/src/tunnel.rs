@@ -112,13 +112,26 @@ pub async fn upgrade(
         .get(&id)
         .await
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "找不到連線"))?;
-    // The server-side WebRTC switch (CRACAMOLE_WEBRTC) is a hard gate: when
-    // it is off, `?webrtc=1` is ignored — no media channel and no `webrtc`
-    // handshake instruction — so even a stale client that still sends it gets
-    // the classic display path (never a black screen). The browser-side gate
-    // (web/js/session/webrtc-gate.js) keeps a current browser from asking in
-    // the first place.
-    let size = if !app.webrtc.enabled && size.wants_webrtc() {
+    // Protocol-level gate (VNC direct WebSocket): web VNC sessions run on
+    // the classic display path by design. A stale or saved client that still
+    // sends `?webrtc=1` for a VNC connection is gated here: the parameter is
+    // ignored, so no media channel and no `webrtc` handshake instruction
+    // reach the daemon — the classic frames keep flowing and the client's
+    // first-frame cancel is untouched. RDP is unaffected.
+    //
+    // The server-side WebRTC switch (CRACAMOLE_WEBRTC) is a second hard
+    // gate: when it is off, `?webrtc=1` is ignored — no media channel and no
+    // `webrtc` handshake instruction — so even a stale client that still
+    // sends it gets the classic display path (never a black screen). The
+    // browser-side gate (web/js/session/webrtc-gate.js) keeps a current
+    // browser from asking in the first place.
+    let size = if connection.protocol == "vnc" && size.wants_webrtc() {
+        tracing::warn!("ignoring ?webrtc=1 on a VNC connection: the classic display path is used");
+        Size {
+            webrtc: None,
+            ..size
+        }
+    } else if !app.webrtc.enabled && size.wants_webrtc() {
         tracing::warn!("ignoring ?webrtc=1: WebRTC is disabled server-side");
         Size {
             webrtc: None,
@@ -250,10 +263,22 @@ pub async fn webrtc_signal(
         ));
     }
     // The connection must exist.
-    app.store
+    let connection = app
+        .store
         .get(&id)
         .await
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "找不到連線"))?;
+    // Protocol-level gate (VNC direct WebSocket): a VNC connection never
+    // creates a WebRTC media session. The tunnel gate already keeps
+    // `?webrtc=1` off the VNC handshake (no media entry can exist for it),
+    // so this rejects a stale client's offer before any RtcSession could be
+    // built — VNC stays on the classic display path.
+    if connection.protocol == "vnc" {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "VNC 連線使用傳統畫面路徑，不建立 WebRTC 媒體工作階段",
+        ));
+    }
     // The media entry exists only once the tunnel opened with `?webrtc=1`.
     // Signaling without an open tunnel is rejected rather than creating an
     // entry that no tunnel-close would ever clean up (AGENTS.md lifecycle),

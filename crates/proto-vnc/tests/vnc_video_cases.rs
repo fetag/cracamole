@@ -13,6 +13,12 @@
 //! - desktop resize: the pipeline is rebuilt and the next access unit is a
 //!   fresh keyframe at the new geometry.
 //! - odd framebuffer geometry: padded to even for I420, padding stays black.
+//! - Phase 3 (5K pin): a 5K-class desktop (beyond H.264 MaxFS) stays on the
+//!   classic display path for the session's whole life; a media session
+//!   resized beyond the envelope ends with an explicit error; UHD 3840x2160
+//!   (within MaxFS) stays on the media path; and a pinned-classic session
+//!   keeps painting on the same live session beyond the browser's 8-second
+//!   offer budget, so the media fallback can never tear it down.
 //!
 //! The geometries stay at or above the openh264 encoder's minimum (both
 //! dimensions ≥ 15): a desktop smaller than that ends the session with the
@@ -238,6 +244,8 @@ fn jpeg_body(rgba: &[u8], w: u16, h: u16, ctrl: u8) -> Vec<u8> {
 
 const RED: [u8; 3] = [255, 0, 0];
 const GREEN: [u8; 3] = [0, 255, 0];
+const BLUE: [u8; 3] = [0, 0, 255];
+const WHITE: [u8; 3] = [255, 255, 255];
 
 // ---------------------------------------------------------------------------------------------
 // H.264 access-unit assertions
@@ -594,4 +602,247 @@ async fn vnc_odd_geometry_is_padded_to_even_h264() {
     );
 
     server.await.unwrap();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Phase 3 (5K pin): delivery-path selection at establishment
+// ---------------------------------------------------------------------------------------------
+
+/// Serialises the tests that hold large render budgets (as vnc_cases.rs's
+/// BIG_SCREEN): a 5K session holds 115,200 KiB and UHD 64,800 KiB of the
+/// 256 MiB shared budget; the suite must not stack them concurrently. Each
+/// guarded test awaits its session's end before the guard drops, so the
+/// permits are genuinely back before the next test acquires.
+static BIG_VIDEO: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A 5K-class desktop with `webrtc` negotiated and a media channel present
+/// stays on the classic display path for the session's whole life: the
+/// desktop arrives as Guacamole image instructions and the media channel
+/// never sees a frame (5120x2880 is 57600 macroblocks, beyond H.264 MaxFS —
+/// no encode is ever attempted, so nothing can black-screen the client).
+#[tokio::test]
+async fn vnc_5k_desktop_stays_on_the_classic_path() {
+    let _guard = BIG_VIDEO.lock().await;
+    let (port, server) = mock(|mut s| async move {
+        open_none(&mut s, 5120, 2880).await;
+        let (_, _, request) = read_setup(&mut s).await;
+        assert_eq!(
+            request,
+            [3, 0, 0, 0, 0, 0, 0x14, 0x00, 0x0b, 0x40],
+            "full initial request at 5120x2880"
+        );
+        s.write_all(&update(&[rect(0, 0, 64, 64, 0, &raw_body(RED, 64, 64))]))
+            .await
+            .unwrap();
+        read_client_message(&mut s).await;
+    })
+    .await;
+    let (media_tx, mut media_rx) = mpsc::channel(16);
+    let mut rig = connect_video(port, true, Some(media_tx)).await;
+
+    // Classic image instructions flow...
+    let mut saw_image = false;
+    for _ in 0..60 {
+        match tokio::time::timeout(Duration::from_millis(250), rig.client.recv()).await {
+            Ok(Some(i)) if i.opcode == "sync" => {
+                rig.client
+                    .send(Instruction::new("sync", [i.args[0].clone()]))
+                    .await
+                    .unwrap();
+            }
+            Ok(Some(i)) if i.opcode == "img" || i.opcode == "end" => {
+                saw_image = true;
+                break;
+            }
+            Ok(Some(i)) => {
+                assert_ne!(
+                    i.opcode, "error",
+                    "the session must not error: {}",
+                    i.args[0]
+                );
+            }
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    assert!(
+        saw_image,
+        "a 5K desktop must reach the client as classic image instructions"
+    );
+    // ...and the media channel stays empty for a full pacing window.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        media_rx.try_recv().is_err(),
+        "a pinned-classic session must not produce H.264 media"
+    );
+    server.await.unwrap();
+    let _ = rig.session.await;
+}
+
+/// A media session resized beyond the H.264 envelope ends with an explicit
+/// error instead of silently switching paths: the client hid its canvas when
+/// video started, so a classic switch would freeze that hidden surface. The
+/// error points at the remedy (reconnect); a fresh session pins the classic
+/// path for the new geometry.
+#[tokio::test]
+async fn vnc_media_resize_beyond_the_envelope_ends_the_session() {
+    let _guard = BIG_VIDEO.lock().await;
+    let (port, server) = mock(|mut s| async move {
+        open_none(&mut s, 1024, 768).await;
+        read_setup(&mut s).await;
+        s.write_all(&update(&[rect(0, 0, 64, 64, 0, &raw_body(RED, 64, 64))]))
+            .await
+            .unwrap();
+        read_client_message(&mut s).await;
+        // Server-initiated resize beyond the envelope (57600 macroblocks).
+        s.write_all(&update(&[rect(0, 0, 5120, 2880, -223, &[])]))
+            .await
+            .unwrap();
+    })
+    .await;
+    let (media_tx, mut media_rx) = mpsc::channel(16);
+    let mut rig = connect_video(port, true, Some(media_tx)).await;
+
+    // The legal initial geometry streams on media first...
+    let au1 = recv_media(&mut media_rx, Duration::from_secs(30), "first access unit").await;
+    assert!(contains_start_code(&au1), "access unit has no start code");
+    // ...then the out-of-envelope resize ends the session with an explicit
+    // error. The client-facing text is the standard plugin-error abort (the
+    // geometry and the reconnect remedy go to the server log, as with every
+    // SessionError::Plugin); what matters here is the status and that the
+    // session ends instead of silently freezing the hidden canvas.
+    let (status, message) = loop {
+        let i = rig.client.recv().await.expect("closed without an error");
+        if i.opcode == "sync" {
+            rig.client
+                .send(Instruction::new("sync", [i.args[0].clone()]))
+                .await
+                .unwrap();
+            continue;
+        }
+        if i.opcode == "error" {
+            break (i.args[1].parse::<u32>().unwrap(), i.args[0].clone());
+        }
+    };
+    assert_eq!(status, 0x0203, "{message}");
+    server.await.unwrap();
+    let _ = rig.session.await;
+}
+
+/// The delivery boundary just below 5K: UHD 3840x2160 (32400 macroblocks,
+/// within MaxFS) stays on the media path — the pin only excludes geometries
+/// H.264 cannot carry, and sub-4K WebRTC behaviour is preserved.
+#[tokio::test]
+async fn vnc_uhd_desktop_stays_on_the_media_path() {
+    let _guard = BIG_VIDEO.lock().await;
+    let (port, server) = mock(|mut s| async move {
+        open_none(&mut s, 3840, 2160).await;
+        read_setup(&mut s).await;
+        s.write_all(&update(&[rect(0, 0, 64, 64, 0, &raw_body(RED, 64, 64))]))
+            .await
+            .unwrap();
+        read_client_message(&mut s).await;
+    })
+    .await;
+    let (media_tx, mut media_rx) = mpsc::channel(16);
+    let rig = connect_video(port, true, Some(media_tx)).await;
+
+    let au = recv_media(&mut media_rx, Duration::from_secs(60), "UHD access unit").await;
+    assert!(contains_start_code(&au), "access unit has no start code");
+    let mut decoder = openh264::decoder::Decoder::new().expect("decoder builds");
+    let image = decoder
+        .decode(&au)
+        .expect("decode succeeds")
+        .expect("the keyframe decodes immediately");
+    let (w, h, luma) = decoded_at(&image, 8, 8);
+    assert_eq!((w, h), (3840, 2160), "UHD must stream at desktop geometry");
+    assert!(luma > 60, "the red block must be bright, got {luma}");
+    server.await.unwrap();
+    let _ = rig.session.await;
+}
+
+/// The server-side half of the 5K-pin regression (the browser half lives in
+/// tests/e2e/vnc.spec.js): with `webrtc` negotiated and a media channel
+/// present, a 5K session must stay on the classic display path of the *same*
+/// session for longer than the browser's 8-second offer budget — classic
+/// image instructions keep flowing round after round, no error ever appears,
+/// the session never ends on its own, and the media channel stays empty.
+/// Together with the client-side cancel-on-first-frame (guac.js), this pins
+/// "a displayable VNC is never torn down by the media fallback".
+#[tokio::test]
+async fn vnc_5k_classic_path_outlives_the_offer_budget() {
+    let _guard = BIG_VIDEO.lock().await;
+    // Four updates spaced past the 8 s OFFER_TIMEOUT_MS in webrtc.js.
+    const ROUNDS: u64 = 4;
+    const SPACING: Duration = Duration::from_millis(2100);
+    let (port, server) = mock(move |mut s| async move {
+        open_none(&mut s, 5120, 2880).await;
+        read_setup(&mut s).await;
+        let corners = [
+            (0u16, 0u16, RED),
+            (5120 - 64, 0, GREEN),
+            (0, 2880 - 64, BLUE),
+            (5120 - 64, 2880 - 64, WHITE),
+        ];
+        for (i, (x, y, color)) in corners.into_iter().enumerate() {
+            if i > 0 {
+                tokio::time::sleep(SPACING).await;
+            }
+            s.write_all(&update(&[rect(x, y, 64, 64, 0, &raw_body(color, 64, 64))]))
+                .await
+                .unwrap();
+            // The classic path's pull: the client asks for the next update
+            // right after delivering this one — on the same tunnel.
+            read_client_message(&mut s).await;
+        }
+    })
+    .await;
+    let (media_tx, mut media_rx) = mpsc::channel(16);
+    let mut rig = connect_video(port, true, Some(media_tx)).await;
+
+    // Each round must produce a classic image instruction on this session.
+    for round in 0..ROUNDS {
+        let mut saw_image = false;
+        let deadline = tokio::time::Instant::now() + SPACING + Duration::from_secs(2);
+        while !saw_image {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "round {round}: no classic image instruction within the round window"
+            );
+            let i = match tokio::time::timeout(
+                deadline - tokio::time::Instant::now(),
+                rig.client.recv(),
+            )
+            .await
+            {
+                Ok(Some(i)) => i,
+                Ok(None) => panic!("round {round}: the session ended instead of painting"),
+                Err(_) => panic!("round {round}: the session went silent"),
+            };
+            if i.opcode == "sync" {
+                rig.client
+                    .send(Instruction::new("sync", [i.args[0].clone()]))
+                    .await
+                    .unwrap();
+                continue;
+            }
+            assert_ne!(i.opcode, "error", "round {round}: {}", i.args[0]);
+            if i.opcode == "img" || i.opcode == "end" {
+                saw_image = true;
+            }
+        }
+    }
+    // The session is still the same live session after the whole budget
+    // window, and the media channel never saw a frame.
+    assert!(
+        !rig.session.is_finished(),
+        "the pinned-classic session ended on its own"
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        media_rx.try_recv().is_err(),
+        "a pinned-classic session must not produce H.264 media"
+    );
+    server.await.unwrap();
+    let _ = rig.session.await;
 }

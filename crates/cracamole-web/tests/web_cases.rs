@@ -974,6 +974,37 @@ impl ProtocolPlugin for CapsSpy {
     }
 }
 
+/// Like [`CapsSpy`], but registered under the VNC protocol name: the web
+/// tunnel gates `?webrtc=1` for VNC connections at the protocol level, so a
+/// test can assert the daemon saw the classic path even for an opt-in query.
+struct VncCapsSpy;
+impl ProtocolPlugin for VncCapsSpy {
+    fn name(&self) -> &'static str {
+        "vnc"
+    }
+    fn arg_names(&self) -> &'static [&'static str] {
+        &["hostname", "port"]
+    }
+    fn run(&self, mut ctx: SessionCtx, _params: Params) -> BoxFuture<Result<(), SessionError>> {
+        Box::pin(async move {
+            let caps = ctx.tx.caps();
+            ctx.tx
+                .send(Instruction::new(
+                    "log",
+                    [
+                        format!("webrtc={}", caps.webrtc),
+                        format!("binary={}", caps.binary_frames),
+                        format!("media={}", ctx.tx.has_media()),
+                    ],
+                ))
+                .await?;
+            ctx.tx.sync().await?;
+            while let Some(_event) = ctx.events.recv().await {}
+            Ok(())
+        })
+    }
+}
+
 /// A plugin that paints one oversized band (larger than the bridge's
 /// tungstenite write buffer) so the binary path is exercised past any
 /// 128 KiB buffering threshold.
@@ -1444,6 +1475,136 @@ async fn web_webrtc_signaling_endpoint_gates() {
         "signaling without an open webrtc tunnel must be 409"
     );
 
+    shutdown.cancel();
+}
+
+/// Protocol-level gate (VNC direct WebSocket): a VNC tunnel opened with
+/// `?webrtc=1` — from a stale or saved client — stays on the classic display
+/// path. The daemon must see `webrtc=false` and no media channel, exactly
+/// like a plain classic tunnel.
+#[tokio::test]
+async fn web_tunnel_vnc_webrtc_opt_in_is_gated_to_classic() {
+    let dir = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = backend.local_addr().unwrap();
+    tokio::spawn(guacd::serve(
+        backend,
+        Arc::new(guacd::Registry::new().with(VncCapsSpy)),
+        guacd::ServerConfig::default(),
+        shutdown.clone(),
+    ));
+    let service = app(dir.path(), address, shutdown.clone()).await;
+    let cookie = login(&service).await;
+    let (_, _, connection) = call(
+        &service,
+        "POST",
+        "/api/connections",
+        Some(json!({
+            "name": "Mac mini",
+            "protocol": "vnc",
+            "params": {"hostname": "mac.local", "port": "5900"}
+        })),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web = listener.local_addr().unwrap();
+    let serving = service.clone();
+    let stop = shutdown.clone();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            serving.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move { stop.cancelled().await })
+        .await
+        .unwrap();
+    });
+    // A stale client still opts the VNC tunnel into the media path.
+    let url = format!(
+        "ws://{web}/api/connections/{}/tunnel?webrtc=1&width=320&height=160",
+        connection["id"].as_str().unwrap()
+    );
+    let mut request = url.as_str().into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("origin", format!("http://{web}").parse().unwrap());
+    request
+        .headers_mut()
+        .insert("cookie", cookie.parse().unwrap());
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", "guacamole".parse().unwrap());
+    let (mut socket, _response) = connect_async(request).await.unwrap();
+
+    let mut parser = Parser::new();
+    let mut log: Option<Vec<String>> = None;
+    while log.is_none() {
+        let message = tokio::time::timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Message::Text(text) = message {
+            parser.feed(text.as_bytes()).unwrap();
+            while let Some(i) = parser.next_instruction() {
+                if i.opcode == "log" {
+                    log = Some(i.args);
+                }
+            }
+        }
+    }
+    // The protocol gate stripped `?webrtc=1`: the daemon negotiated the
+    // classic path (webrtc=false, no media channel) — and `binary` (absent
+    // from the query) stayed off independently.
+    assert_eq!(
+        log.unwrap(),
+        ["webrtc=false", "binary=false", "media=false"]
+    );
+    shutdown.cancel();
+}
+
+/// Protocol-level gate (VNC direct WebSocket): the signaling endpoint
+/// rejects a VNC connection outright — no media entry, no RtcSession — even
+/// though the site-wide switch is on and the connection exists.
+#[tokio::test]
+async fn web_webrtc_signaling_rejects_vnc_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let shutdown = CancellationToken::new();
+    // The default app fixture has the site-wide switch ON, so only the
+    // protocol gate can produce the rejection.
+    let service = app(dir.path(), "127.0.0.1:9".parse().unwrap(), shutdown.clone()).await;
+    let cookie = login(&service).await;
+    let (_, _, connection) = call(
+        &service,
+        "POST",
+        "/api/connections",
+        Some(json!({
+            "name": "Mac mini",
+            "protocol": "vnc",
+            "params": {"hostname": "mac.local", "port": "5900"}
+        })),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    let id = connection["id"].as_str().unwrap();
+    let (status, _, body) = call(
+        &service,
+        "POST",
+        &format!("/api/connections/{id}/webrtc"),
+        Some(json!({"sdp": "not-a-real-sdp"})),
+        Some(&cookie),
+        "http://localhost",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "VNC signaling must be rejected at the protocol gate: {body}"
+    );
     shutdown.cancel();
 }
 

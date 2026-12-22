@@ -24,7 +24,7 @@ function setStatus(text, dotState) {
 }
 
 function setControls(connected) {
-  for (const id of ['toggle-clipboard', 'toggle-keybar', 'collapse-chrome']) $(id).disabled = !connected;
+  for (const id of ['toggle-clipboard', 'toggle-keybar', 'collapse-chrome', 'toggle-display-mode']) $(id).disabled = !connected;
   const params = current?.connection.params || {};
   const canPaste = connected && params['read-only'] !== 'true' && params['disable-paste'] !== 'true';
   $('quick-paste').disabled = !canPaste;
@@ -202,6 +202,12 @@ export async function openSession(connection, { webrtc } = {}) {
   $('status-meta').textContent = meta;
   $('overlay-endpoint').textContent = meta;
   $('send-cad').hidden = connection.protocol !== 'rdp';
+  // The display mode toggle (適合視窗/原始大小) is a desktop control; the
+  // terminals resize the remote PTY to the window instead and never
+  // enlarge, so they get no toggle.
+  const desktop = connection.protocol === 'rdp' || connection.protocol === 'vnc';
+  $('toggle-display-mode').hidden = !desktop;
+  $('toggle-display-mode').setAttribute('aria-pressed', 'true');
   renderKeybar();
   const target = current;
   setControls(false);
@@ -243,13 +249,16 @@ export async function openSession(connection, { webrtc } = {}) {
   if (window.matchMedia('(pointer: coarse)').matches) setKeybarVisible(true);
 }
 
-// WebRTC negotiation failed (Phase 3 Stage 0e). A `?webrtc=1` tunnel delivers
-// H.264 over the media channel only, so the classic canvas would stay blank:
-// close this session and reopen the same connection without the webrtc
-// option, which lands on the classic JPEG/PNG path. dispose() suppresses the
-// intermediate closed state (nothing user-facing flashes), and the reopen
-// carries webrtc:false, so it never re-enters the WebRTC path — the fallback
-// cannot loop.
+// WebRTC negotiation failed (Phase 3 Stage 0e). While the session is still
+// waiting on the media path, a `?webrtc=1` tunnel delivers H.264 over the
+// media channel only and the classic canvas stays blank: close this session
+// and reopen the same connection without the webrtc option, which lands on
+// the classic JPEG/PNG path. A session that already paints classic frames on
+// its tunnel never reaches here — guac.js cancels the media attempt on the
+// first classic frame instead of failing over (Phase 3, 5K pin). dispose()
+// suppresses the intermediate closed state (nothing user-facing flashes), and
+// the reopen carries webrtc:false, so it never re-enters the WebRTC path —
+// the fallback cannot loop.
 function retryWithoutWebrtc(connection) {
   const target = current;
   if (!target) return;
@@ -274,6 +283,7 @@ export function closeSession({ fromHistory = false, keepHistory = false } = {}) 
   $('session-chip').hidden = true;
   $('back-to-menu').hidden = true;
   $('send-cad').hidden = true;
+  $('toggle-display-mode').hidden = true;
   $('status-meta').textContent = '';
   $('overlay-endpoint').textContent = '';
   $('clipboard-text').value = '';
@@ -333,6 +343,13 @@ export function initStage(callbacks) {
   $('back-to-menu').addEventListener('click', () => closeSession());
   $('pill-back').addEventListener('click', () => closeSession());
   $('toggle-keybar').addEventListener('click', () => setKeybarVisible($('keybar').hidden));
+  $('toggle-display-mode').addEventListener('click', () => {
+    const session = current?.session;
+    if (!session?.setDisplayMode) return;
+    const next = session.getDisplayMode() === 'fit' ? 'actual' : 'fit';
+    if (session.setDisplayMode(next))
+      $('toggle-display-mode').setAttribute('aria-pressed', String(next === 'fit'));
+  });
   $('send-cad').addEventListener('click', () => current?.session?.sendCombo(CTRL_ALT_DEL));
   $('toggle-clipboard').addEventListener('click', () => {
     const panel = $('clipboard-panel');

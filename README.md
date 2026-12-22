@@ -184,7 +184,7 @@ location / {
 | `CRACAMOLE_FORCE_SOFTWARE_VIDEO` | 否 | 未設（自動） | 設為 `1`／`true`／`yes`／`on` 強制內建軟體 H.264 編碼器（openh264）；未設時 RDP／VNC 媒體路徑執行期自動嘗試 VA-API 硬體編碼器，不可用時有界回退軟體（見「硬體編碼」） |
 | `LOG_LEVEL` | 否 | `info` | `error`／`warn`／`info`／`debug`／`trace` |
 
-WebRTC 媒體路徑（RDP／VNC 的 H.264）預設啟用，但 ICE host candidate 是伺服器位址；經只轉送 TCP/HTTPS 的 reverse proxy（NPM）從網際網路連線時，瀏覽器到不了該 candidate，需要 `CRACAMOLE_TURN_*` 設定的 TURN 中繼才能穿透。TURN 帳密有值而 URL 為空時只會記警告（TURN 停用）；URL 有值而帳密不全、或 URL 缺少 `turn:`／`turns:` scheme 時啟動失敗並指出變數名稱。
+WebRTC 媒體路徑（RDP 的 H.264）預設啟用，但 ICE host candidate 是伺服器位址；經只轉送 TCP/HTTPS 的 reverse proxy（NPM）從網際網路連線時，瀏覽器到不了該 candidate，需要 `CRACAMOLE_TURN_*` 設定的 TURN 中繼才能穿透。TURN 帳密有值而 URL 為空時只會記警告（TURN 停用）；URL 有值而帳密不全、或 URL 缺少 `turn:`／`turns:` scheme 時啟動失敗並指出變數名稱。Web VNC 工作階段直接走傳統 WebSocket：瀏覽器不送 `?webrtc=1`、不建立 VNC 媒體或 signaling，也不因 ICE 回退重握 RFB；伺服端並對已存或舊客戶端帶 `webrtc=1` 的 VNC upgrade 做協定級 gate（忽略該參數、signaling 拒絕），既有 traditional-first-frame 取消機制保留給 RDP。底層 VNC／H.264 實驗支援（proto-vnc 媒體通道、MaxFS 釘選決定）保留，不改全站 WebRTC 開關，也不影響 RDP WebRTC 或 SSH／Telnet。
 
 TURN relay 預設不啟動。若要使用內附的 coturn 服務，請以 `docker/turnserver.conf` 為範本建立自己的設定，先更換範例帳密，再將設定放在主機 `/etc/cracamole/turnserver.conf`（或用 `CRACAMOLE_TURN_CONFIG` 指定其他路徑），啟動 Compose 時加上 `--profile turn`。
 
@@ -224,7 +224,7 @@ RDP／VNC 的 H.264 媒體路徑（WebRTC）在執行期自動選擇編碼器。
 
 1. **驗證與 Session**：密碼由環境變數提供、無預設值、至少 12 字元；Argon2id 雜湊（併發受限）；登入依 IP 限流（60 秒 10 次，超限 `429`）；Cookie 為 `HttpOnly; SameSite=Strict`、8 小時、存於記憶體；狀態變更 API 與 WebSocket 升級強制同源檢查；登出、到期或收到 `SIGTERM`／`SIGINT` 時立即中止該 Session 的所有 tunnel 與探測。
 2. **主機身分**：SSH 嚴格比對 `known_hosts`（含 `@revoked`），首次連線先阻擋並顯示 SHA-256 指紋供核對，**絕不靜默降級為不驗證**；RDP 預設驗證憑證鏈，自簽憑證可核對後釘選指紋。探測全系統最多 4 併發、10 秒逾時，且不傳送登入帳密。
-3. **資源預算**：RDP 與 VNC 桌面單邊上限 4096px，全程序圖形記憶體分別為 512 MiB／256 MiB；VNC 有解壓縮上限，且設了帳密卻只提供「無驗證」時拒絕連線。剪貼簿每連線最多 4 條串流、256 KiB；SSH／Telnet 貼上會過濾 `ESC` 與危險控制字元。
+3. **資源預算**：RDP 桌面單邊上限 4096px；VNC 單邊上限 5120px 且總像素上限 2^24（原生 5K 5120×2880 含旋轉；5120×4792 這類非標準超長桌面仍明確拒絕），全程序圖形記憶體分別為 512 MiB／256 MiB（5K 工作階段每席 112.5 MiB，預算內最多兩席並行）；VNC 有解壓縮上限，且設了帳密卻只提供「無驗證」時拒絕連線。剪貼簿每連線最多 4 條串流、256 KiB；SSH／Telnet 貼上會過濾 `ESC` 與危險控制字元。
 4. **機密保存（重要）**：連線設定以原子替換寫入 `/data/connections.json`（目錄 `0700`、檔案 `0600`）。**密碼、私鑰、密語目前以明文保存，尚未實作靜態加密**，請保護 Docker volume、備份與 `.env`。HTTP API 只回傳 `configured_secrets` 清單，不回傳機密原文。
 5. **VNC／ARD 只加密登入憑證，畫面與輸入不加密**，請在受信任網路、VPN 或 SSH 通道內使用。
 
@@ -255,9 +255,9 @@ docker compose -p cracamole-e2e -f docker/compose.e2e.yml down -v
 
 | 類別 | 已實作 | 尚未納入 |
 |---|---|---|
-| 協定 | SSH、Telnet、RDP（NLA/TLS、動態縮放）、VNC（ARD、Tight/ZRLE/Hextile/CopyRect/Raw） | VNC 遠端游標／客戶端縮放、Kubernetes、Serial、SFTP、RDP 音訊／磁碟機／RemoteApp |
+| 協定 | SSH、Telnet、RDP（NLA/TLS、動態縮放）、VNC（ARD、Tight/ZRLE/Hextile/CopyRect/Raw、客戶端縮放：適合視窗／原始大小） | VNC 遠端游標、Kubernetes、Serial、SFTP、RDP 音訊／磁碟機／RemoteApp |
 | 管理 | 單一管理員、限流、同源檢查、受信任代理 | 多使用者、RBAC、OIDC／LDAP、靜態加密 |
-| 介面 | 亮暗主題、最大化畫面、覆蓋式連線庫、群組與常駐狀態、行動端輔助鍵 | 多分頁工作階段、錄影回放、共享連線 |
+| 介面 | 亮暗主題、最大化畫面、桌面適合視窗／原始大小切換、覆蓋式連線庫、群組與常駐狀態、行動端輔助鍵 | 多分頁工作階段、錄影回放、共享連線 |
 
 ## 致敬與授權
 

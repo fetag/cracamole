@@ -56,12 +56,19 @@ export function decodeBinaryFrame(buffer) {
  * instructions reach the Guacamole client as usual; binary messages are
  * decoded and passed to `onFrame`.
  *
+ * `onImageBand`, when given, is called once per text `img` instruction —
+ * the start of a classic image band on the text path. Together with the
+ * binary frames (`onFrame`), it lets the session layer observe "a real
+ * canvas frame just reached this tunnel" without parsing or wrapping the
+ * Guacamole client's own instruction handling.
+ *
  * @param {string} tunnelURL
  * @param {function({stream:number, x:number, y:number, mimetype:string,
  *     data:!Uint8Array}): void} onFrame
+ * @param {function(): void} [onImageBand]  text image band observed
  * @returns {!Guacamole.Tunnel}
  */
-export function createBinaryTunnel(tunnelURL, onFrame) {
+export function createBinaryTunnel(tunnelURL, onFrame, onImageBand) {
   const tunnel = new Guacamole.Tunnel();
   let socket = null;
   let parser = null;
@@ -124,6 +131,11 @@ export function createBinaryTunnel(tunnelURL, onFrame) {
     tunnel.setState(Guacamole.Tunnel.State.CONNECTING);
     parser = new Guacamole.Parser();
     parser.oninstruction = function instructionReceived(opcode, args) {
+      // Observe classic image bands on the text path before anything else
+      // consumes the instruction (the `img` opcode is image-specific;
+      // clipboard and other streams do not use it).
+      if (opcode === 'img' && onImageBand)
+        onImageBand();
       if (tunnel.uuid === null) {
         if (opcode === Guacamole.Tunnel.INTERNAL_DATA_OPCODE && args.length === 1)
           tunnel.setUUID(args[0]);

@@ -14,8 +14,11 @@ use std::time::{Duration, Instant};
 /// leaving 1536 characters of headroom under the cap for instruction framing.
 pub const MAX_BLOB_BYTES: usize = 48000;
 
-/// Largest width or height of the display in pixels. A client-chosen size must not be able to make
-/// the server allocate an arbitrarily large framebuffer (4096x4096 RGBA is 64 MiB).
+/// Largest width or height of a default [`Display`]. A client-chosen size must not be able to
+/// make the server allocate an arbitrarily large framebuffer (4096x4096 RGBA is 64 MiB).
+/// Callers with a different, explicitly validated policy (e.g. proto-vnc's 5K support) build a
+/// [`Display::new_with_max_dimension`] instead; this constant stays the cap for RDP, the
+/// terminals and every other existing caller.
 pub const MAX_DIMENSION: u32 = 4096;
 
 /// Composite mode OVER (0xE). The framebuffer is fully opaque, so this equals a replace, but
@@ -160,6 +163,13 @@ impl DirtyRow {
 pub struct Display {
     w: u32,
     h: u32,
+    /// Per-side cap this instance clamps to. [`MAX_DIMENSION`] for a default
+    /// [`Display::new`]; a caller-specific cap for
+    /// [`Display::new_with_max_dimension`]. The clamp is a mechanical
+    /// backstop — policy beyond it (e.g. proto-vnc's total-pixel budget) is
+    /// enforced by the caller before construction, so legitimate sizes are
+    /// never silently truncated.
+    max_dimension: u32,
     fb: Vec<u8>,
     spans: Vec<DirtyRow>,
     /// Recorded intra-framebuffer moves awaiting a flush (see [`CopyOp`]).
@@ -179,10 +189,22 @@ pub struct Display {
 
 impl Display {
     pub fn new(w: u32, h: u32) -> Self {
-        let (w, h) = (w.clamp(1, MAX_DIMENSION), h.clamp(1, MAX_DIMENSION));
+        Self::new_with_max_dimension(w, h, MAX_DIMENSION)
+    }
+
+    /// Like [`Display::new`], but bounded by a caller-specific per-side cap
+    /// instead of [`MAX_DIMENSION`]. `max_dimension` must be at least 1.
+    /// Sizes above the cap are clamped (the same backstop semantics as the
+    /// default constructor); a caller that validates and explicitly rejects
+    /// oversized geometries before construction — like proto-vnc's screen
+    /// budget — passes a cap at or above its validated maximum, so every
+    /// size it accepts reaches the framebuffer unclipped.
+    pub fn new_with_max_dimension(w: u32, h: u32, max_dimension: u32) -> Self {
+        let (w, h) = (w.clamp(1, max_dimension), h.clamp(1, max_dimension));
         let mut d = Self {
             w,
             h,
+            max_dimension,
             fb: vec![0; (w as usize) * (h as usize) * 4],
             spans: vec![DirtyRow::default(); h as usize],
             copies: vec![],
@@ -224,8 +246,14 @@ impl Display {
     }
 
     /// Resize, preserving overlapping content. Everything becomes dirty and a `size` is emitted.
+    /// The per-side clamp uses this instance's cap (the default [`MAX_DIMENSION`], or the
+    /// caller-specific one from [`Display::new_with_max_dimension`]); a caller that validates
+    /// and rejects oversized geometries first never hits it.
     pub fn resize(&mut self, w: u32, h: u32) {
-        let (w, h) = (w.clamp(1, MAX_DIMENSION), h.clamp(1, MAX_DIMENSION));
+        let (w, h) = (
+            w.clamp(1, self.max_dimension),
+            h.clamp(1, self.max_dimension),
+        );
         if (w, h) == (self.w, self.h) {
             return;
         }

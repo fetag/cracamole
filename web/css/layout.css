@@ -182,16 +182,26 @@
 }
 
 /* The wrapper that holds the Guacamole display element. It fills the mount and
-   centers the display, so a scaled-down desktop (VNC/ARD, which cannot resize
-   server-side) is letterboxed and centered instead of left-aligned. RDP and the
-   terminals resize server-side and already fill the mount, so centering is a
-   no-op for them. */
+   centers the display, so a fitted desktop (適合視窗: enlarge or shrink to the
+   window, or 原始大小: 1:1, clipped when oversized) is letterboxed and centered
+   instead of left-aligned. RDP and the terminals resize server-side and already
+   fill the mount, so centering is a no-op for them. */
 .display-host {
   position: absolute;
   inset: 0;
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+/* The vendor bounds div is the flex item. Flex items default to
+   flex-shrink: 1, so in 原始大小 mode with a desktop larger than the mount the
+   bounds would squash to the container width — pinning the visual to the
+   top-left and shifting the pointer origin (Guacamole.Mouse maps through
+   offsetLeft/offsetTop). Refuse the shrink: the bounds keep the full fitted
+   rectangle and the mount clips the centered overflow instead. */
+.display-host > * {
+  flex-shrink: 0;
 }
 
 .terminal:focus-visible {
@@ -210,12 +220,13 @@
   resize: none;
 }
 
-/* WebRTC video (Phase 3 Stage 0e, D-15): the H.264 stream renders here once the
-   peer connection is ready, replacing the Guacamole canvas. Before the first
-   metadata it letterboxes inside the mount; afterwards the script lays it out
-   fitted to the mount (largest rectangle at or below 1:1 with the stream's
-   aspect, centered — letterboxed like the classic display element), and the
-   mount clips any overflow. */
+/* WebRTC video (Phase 3 Stage 0e, RDP only since the VNC direct-WebSocket
+   change): the H.264 stream renders here once the peer connection is ready,
+   replacing the Guacamole canvas. Before the first metadata it letterboxes
+   inside the mount; afterwards the script lays it out with the shared display
+   fit (display-fit.js — the same geometry the classic canvas uses: 適合視窗
+   enlarge-or-shrink or 原始大小 1:1, centered), and the mount clips any
+   overflow. */
 .terminal-video {
   position: absolute;
   inset-block-start: 0;

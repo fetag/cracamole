@@ -16,6 +16,18 @@
 //! image instructions — the same delivery state (proto_media::VideoPipeline) and gate as proto-rdp.
 //! Media paces the next pull after delivery, letting the RFB server coalesce changes before it
 //! sends the next update. No timer races the RFB read, and no encoded access unit is dropped.
+//!
+//! Phase 3 (5K pin): the H.264 path is additionally gated by the initial geometry, pinned once at
+//! establishment. H.264 can only carry a frame within the specification's MaxFS (32768 macroblocks;
+//! a 5120x2880 desktop is 57600), so a 5K-class session stays on the classic display path for its
+//! whole life — a WebRTC-enabled client watching a 5K Mac never gambles on an un-encodable geometry
+//! and never black-screens waiting for media that cannot come. The pin is per session and
+//! deterministic: a later resize back below the envelope does not switch an already-classic session
+//! to media. A resize of an actively-streaming session beyond the envelope ends it with an explicit
+//! error (the client has already hidden its canvas for video, so a silent classic switch would
+//! freeze it); reconnecting yields a fresh session on the classic path. A pipeline setup failure for
+//! a legal geometry likewise keeps the session on the classic path instead of ending it — no frames
+//! have flowed yet, so the canvas is still the visible surface.
 
 use crate::decode::{Decoder, Message};
 use crate::handshake::{handshake, ServerInit};
@@ -226,9 +238,29 @@ async fn server_loop<R: AsyncRead + Unpin>(
     // that has not wired the RtcSession yet) the classic display path stays in
     // charge, so a `?webrtc=1` client never ends up with a black screen (same
     // gate as proto-rdp).
-    let webrtc_video = tx.caps().webrtc && tx.has_media();
+    //
+    // Phase 3 (5K pin): the delivery path is pinned once, at establishment, by
+    // the initial geometry. H.264 can only carry a frame within the
+    // specification's MaxFS (32768 macroblocks; 5120x2880 is 57600), so a
+    // 5K-class desktop stays on the classic display path for the session's
+    // whole life — deterministic, per session, no site-wide WebRTC change.
+    let (init_w, init_h) = screen.size();
+    let media_candidate = tx.caps().webrtc && tx.has_media();
+    let webrtc_video = media_candidate && proto_media::geometry_within_h264_maxfs(init_w, init_h);
+    if media_candidate && !webrtc_video {
+        tracing::info!(
+            width = init_w,
+            height = init_h,
+            "VNC desktop exceeds the H.264 video envelope; this session stays on the classic display path"
+        );
+    }
     // H.264 delivery state (webrtc_video only); rebuilt on geometry changes.
     let mut video: Option<VideoPipeline> = None;
+    // Sticky per session: a setup failure for a legal geometry keeps the
+    // session on the classic path (no frames have flowed yet, so the client's
+    // canvas is still the visible surface) instead of ending it, and instead
+    // of retrying the construction on every frame.
+    let mut video_unavailable = false;
     let mut last_flush: Option<Instant> = None;
     let mut pacer = FramePacer::new();
     loop {
@@ -240,27 +272,52 @@ async fn server_loop<R: AsyncRead + Unpin>(
             Message::Update { resized } => {
                 if webrtc_video {
                     if resized {
-                        // Geometry changed: the H.264 pipeline is rebuilt
-                        // from the new desktop size on the next frame.
+                        let (w, h) = screen.size();
+                        if !proto_media::geometry_within_h264_maxfs(w, h) {
+                            // The client hid its canvas when video started; a
+                            // silent switch to classic would freeze that hidden
+                            // canvas. End with an explicit error (the reason
+                            // stays in the server log): reconnecting starts a
+                            // fresh session, which pins the classic path for
+                            // the new geometry.
+                            return Err(SessionError::plugin(
+                                Status::UpstreamError,
+                                format!(
+                                    "The desktop changed to {w}x{h}, beyond the H.264 video envelope; reconnect to continue on the classic display path."
+                                ),
+                            ));
+                        }
+                        // Geometry changed within the envelope: the H.264
+                        // pipeline is rebuilt from the new desktop size on the
+                        // next frame.
                         video = None;
                     }
                     let (w, h) = screen.size();
-                    if video.is_none() {
+                    if video.is_none() && !video_unavailable {
                         // The hardware factory is lazy and non-blocking:
                         // it hands back an isolated-worker proxy (probe,
                         // encoder construction and every FFI call run off
                         // the session task under bounded timeouts; the
                         // probe is cached per process). Every failure falls
                         // back to the built-in software encoder.
-                        video = Some(
-                            VideoPipeline::with_preferred_encoder(
-                                w,
-                                h,
-                                proto_media::preferred_video_encoder,
-                            )
-                            .map_err(|e| video_error(format!("H.264 encoder setup failed: {e}")))?,
-                        );
+                        match VideoPipeline::with_preferred_encoder(
+                            w,
+                            h,
+                            proto_media::preferred_video_encoder,
+                        ) {
+                            Ok(pipeline) => video = Some(pipeline),
+                            Err(e) => {
+                                tracing::warn!(
+                                    "H.264 pipeline setup failed at {w}x{h}; this session stays on the classic display path: {e}"
+                                );
+                                video_unavailable = true;
+                            }
+                        }
                     }
+                }
+                let use_media = webrtc_video && !video_unavailable && video.is_some();
+                if use_media {
+                    let (w, h) = screen.size();
                     // The framebuffer is the full desktop (w*h*4 RGBA bytes);
                     // VideoPipeline pads an odd geometry with black.
                     let frame = video
@@ -319,7 +376,7 @@ async fn server_loop<R: AsyncRead + Unpin>(
                 }
                 let (w, h) = screen.size();
                 size.store(pack((w, h)), Ordering::Relaxed);
-                if webrtc_video {
+                if use_media {
                     // Delay the next request, not consumption of its reply: a pull-based server
                     // can merge changes during the interval. The RFB reader stays non-cancelling.
                     tokio::time::sleep(VIDEO_INTERVAL).await;
