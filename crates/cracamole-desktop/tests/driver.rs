@@ -9,7 +9,10 @@ async fn unknown_ssh_host_reports_upstream_not_found() {
         name: "missing".into(),
         protocol: "ssh".into(),
         params: BTreeMap::from([
-            ("hostname".into(), "no-such-host.invalid".into()),
+            // 尾點的絕對名稱：RFC 6761 保留 `.invalid` 必回 NXDOMAIN，且尾點
+            // 防止 resolver 的 search domain（如 wildcard DNS 的 `fetag.net`）把
+            // 單标签名稱補成可解析的 FQDN，確保任何環境下 lookup 都失敗。
+            ("hostname".into(), "no-such-host.invalid.".into()),
             ("username".into(), "fixture".into()),
             ("password".into(), "fixture-secret".into()),
         ]),
