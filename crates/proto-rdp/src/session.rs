@@ -324,6 +324,24 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
                         dirty = true;
                     }
                 }
+                // A server-side desktop resize (Display Control DesktopSize) makes the
+                // server answer with ResetGraphics; IronRDP's graphics pipeline then
+                // auto-resizes `image` to the new geometry *without* a
+                // Deactivation-Reactivation sequence, so the Flow::Reactivate arm above
+                // never runs for a plain resize. Resync the Guacamole display, the size
+                // tracker, and the H.264 pipeline to the resized image here — otherwise
+                // VideoPipeline keeps the old geometry and rejects (when the new frame is
+                // larger) or letterboxes (when smaller) it, leaving a stale, unrefreshed
+                // region on screen. When Reactivate did run it already set
+                // desktop == image, so this check is a no-op in that case.
+                let resized = (image.width(), image.height());
+                if resized != desktop {
+                    display.resize(u32::from(resized.0), u32::from(resized.1));
+                    desktop = resized;
+                    // Geometry changed: rebuild the H.264 pipeline at the new size.
+                    video = None;
+                    dirty = true;
+                }
             }
             Some(clip_event) = clip_rx.recv() => {
                 // 只記錄事件種類，不記錄剪貼簿內容。
