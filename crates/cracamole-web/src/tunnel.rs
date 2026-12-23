@@ -350,6 +350,25 @@ pub async fn webrtc_signal(
     if entry.rtc().is_some() {
         return Err(ApiError::new(StatusCode::CONFLICT, "WebRTC 協商已在進行中"));
     }
+    // Diagnostic: log only candidate/media lines of the offer — never
+    // ice-ufrag/ice-pwd (session credentials). An offer without usable
+    // candidates starves the server-side ICE agent into silence; the
+    // candidate lines say exactly what the browser sent.
+    let offer_lines: Vec<&str> = body
+        .sdp
+        .lines()
+        .filter(|l| {
+            l.starts_with("a=candidate")
+                || l.starts_with("m=")
+                || l.starts_with("a=mid")
+                || l.starts_with("a=setup")
+        })
+        .collect();
+    tracing::debug!(
+        count = offer_lines.len(),
+        ?offer_lines,
+        "webrtc offer SDP diagnostic lines"
+    );
     // Parse the offer eagerly: malformed SDP is a 400 (and no peer connection
     // has been built yet, so nothing leaks).
     let offer = RTCSessionDescription::offer(body.sdp)
@@ -377,6 +396,18 @@ pub async fn webrtc_signal(
         answer.sdp.contains("typ host"),
         answer.sdp.contains("typ srflx"),
         answer.sdp.contains("typ relay")
+    );
+    // Diagnostic: the candidate/media lines the browser actually receives
+    // (no ice-ufrag/ice-pwd).
+    let answer_lines: Vec<&str> = answer
+        .sdp
+        .lines()
+        .filter(|l| l.starts_with("a=candidate") || l.starts_with("m="))
+        .collect();
+    tracing::debug!(
+        count = answer_lines.len(),
+        ?answer_lines,
+        "webrtc answer SDP diagnostic lines"
     );
     // Store the session and wake the pump. If a concurrent signal raced us to
     // the same entry, close the session we built and report the conflict.
