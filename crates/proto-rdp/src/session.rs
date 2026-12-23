@@ -49,9 +49,14 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
     let webrtc_video = caps.webrtc && ctx.tx.has_media();
     let (clip_tx, mut clip_rx) = tokio::sync::mpsc::channel(EVENT_QUEUE);
     let clipboard_enabled = !(settings.disable_copy && settings.disable_paste);
+    let run_started = Instant::now();
     let connecting = async {
+        let tcp_started = Instant::now();
         let stream = connect_tcp(&settings.hostname, settings.port, settings.timeout_secs).await?;
-        tracing::info!("RDP TCP connection successful.");
+        tracing::info!(
+            elapsed_ms = tcp_started.elapsed().as_millis(),
+            "RDP TCP connection successful."
+        );
         establish(
             &settings,
             stream,
@@ -99,6 +104,9 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
     let mut dirty = true;
     let mut last_frame: Option<Instant> = None;
     let mut last_sync: Option<Instant> = None;
+    // First graphics update from the server: logged once, it separates the
+    // server-side session/logon time from the client-side handshake time.
+    let mut first_graphics: Option<Instant> = None;
     let mut pacer = FramePacer::new();
     let mut heartbeat = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -107,6 +115,15 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
     let mut local_clipboard: Option<String> = None;
     let mut clip_stream: u32 = 0x4000_0000;
     let mut resize: Option<((u32, u32), Instant)> = None;
+
+    // The Guacamole client leaves WAITING only upon the first `sync`. On the
+    // WebRTC media path the classic flush cadence never runs (frames go to the
+    // media channel), so without this the client would sit in WAITING until the
+    // 5 s heartbeat — the browser's WebRTC attempt, and with it the first
+    // screen, would start seconds late. Commit one sync immediately after
+    // establishment, like an early heartbeat.
+    ctx.tx.sync().await?;
+    tracing::debug!("RDP initial sync committed.");
 
     loop {
         let resize_due = async {
@@ -168,7 +185,7 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
                 let outputs = stage
                     .process_fastpath_input(&mut image, &events)
                     .map_err(session_error)?;
-                match handle_outputs(outputs, &mut framed, &mut pending).await? {
+                match handle_outputs(outputs, &mut framed, &mut pending, run_started, &mut first_graphics).await? {
                     Flow::Continue => {}
                     Flow::Terminate => return Ok(()),
                     Flow::Reactivate => {
@@ -192,7 +209,7 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
                 let outputs = stage
                     .process(&mut image, action, &payload, received_at)
                     .map_err(session_error)?;
-                match handle_outputs(outputs, &mut framed, &mut pending).await? {
+                match handle_outputs(outputs, &mut framed, &mut pending, run_started, &mut first_graphics).await? {
                     Flow::Continue => {}
                     Flow::Terminate => return Ok(()),
                     Flow::Reactivate => {
@@ -437,6 +454,8 @@ async fn handle_outputs(
     outputs: Vec<ActiveStageOutput>,
     framed: &mut Framed,
     pending: &mut Vec<ironrdp_pdu::geometry::InclusiveRectangle>,
+    run_started: Instant,
+    first_graphics: &mut Option<Instant>,
 ) -> Result<Flow, SessionError> {
     for output in outputs {
         match output {
@@ -448,7 +467,17 @@ async fn handle_outputs(
                     )
                 })?;
             }
-            ActiveStageOutput::GraphicsUpdate(rect) => pending.push(rect),
+            ActiveStageOutput::GraphicsUpdate(rect) => {
+                if first_graphics.is_none() {
+                    let now = Instant::now();
+                    *first_graphics = Some(now);
+                    tracing::info!(
+                        since_session_start_ms = (now - run_started).as_millis(),
+                        "RDP first graphics update received"
+                    );
+                }
+                pending.push(rect);
+            }
             ActiveStageOutput::Terminate(reason) => {
                 tracing::info!("RDP server ended the session: {reason}");
                 return Ok(Flow::Terminate);

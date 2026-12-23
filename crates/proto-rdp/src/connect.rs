@@ -16,6 +16,7 @@ use ironrdp_tls::CertificateValidation;
 use ironrdp_tokio::{NetworkClient, TokioFramed};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
+use std::time::Instant;
 use tokio::net::TcpStream;
 use x509_cert::der::Encode;
 
@@ -204,6 +205,7 @@ pub async fn establish(
     height: u32,
     clipboard: Option<tokio::sync::mpsc::Sender<crate::clipboard::ClipEvent>>,
 ) -> Result<(Framed, ConnectionResult), SessionError> {
+    let started = Instant::now();
     let peer: SocketAddr = stream
         .peer_addr()
         .map_err(|e| SessionError::plugin(Status::UpstreamUnavailable, e.to_string()))?;
@@ -221,6 +223,7 @@ pub async fn establish(
     let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
         .await
         .map_err(upstream)?;
+    let x224_done = started.elapsed();
 
     // A pinned fingerprint is checked after the handshake (below). It is stricter than `ignore-cert`,
     // so it wins when both are set.
@@ -260,6 +263,7 @@ pub async fn establish(
                     format!("TLS handshake with the RDP server failed: {e}"),
                 )
             })?;
+    let tls_done = started.elapsed();
     if let Some(pin) = &pinned {
         let actual = fingerprint(&cert).unwrap_or_default();
         if &actual != pin {
@@ -299,6 +303,14 @@ pub async fn establish(
             upstream(text)
         }
     })?;
+    let total = started.elapsed();
+    tracing::info!(
+        x224_ms = x224_done.as_millis(),
+        tls_ms = (tls_done - x224_done).as_millis(),
+        finalize_ms = (total - tls_done).as_millis(),
+        total_ms = total.as_millis(),
+        "RDP handshake phases"
+    );
     match outcome {
         ConnectionOutcome::Connected(result) => Ok((framed, result)),
         _ => Err(upstream("server redirection is not supported")),

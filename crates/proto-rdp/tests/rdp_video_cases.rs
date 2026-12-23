@@ -227,6 +227,47 @@ async fn rdp_desktop_reaches_the_media_channel_as_h264() {
         .expect("session ended with an error");
 }
 
+/// The WebRTC media path never flushes the classic display, so `sync`
+/// instructions come only from the initial sync right after establishment
+/// and the 5 s heartbeat. The Guacamole client stays in WAITING until the
+/// first `sync`, and the browser only starts its WebRTC attempt from
+/// CONNECTED — a late first sync delays the first screen by seconds (a real
+/// deployment measured ~5.2 s before the fix). The first instruction after
+/// the handshake must therefore be `sync` well within the heartbeat interval.
+#[tokio::test]
+async fn webrtc_path_sends_an_initial_sync_before_the_heartbeat() {
+    let Some(binary) = fixture_binary() else {
+        eprintln!("skip: rdp-fixture binary not found (build tests/rdp-fixture or set CRACAMOLE_RDP_FIXTURE)");
+        return;
+    };
+    let (media_tx, _media_rx) = mpsc::channel(16);
+    let (mut client, server, _fixture) = rdp_session(binary, true, Some(media_tx)).await;
+
+    let first = tokio::time::timeout(Duration::from_secs(2), client.recv())
+        .await
+        .unwrap_or_else(|_| {
+            panic!("no instruction within 2 s — the initial sync never arrived (heartbeat is 5 s)")
+        })
+        .expect("session closed before the initial sync");
+    assert_eq!(
+        first.opcode, "sync",
+        "the first instruction was not the initial sync"
+    );
+
+    client
+        .send(guac_protocol::Instruction::new(
+            "disconnect",
+            Vec::<String>::new(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), server)
+        .await
+        .expect("session task did not finish")
+        .expect("session task panicked")
+        .expect("session ended with an error");
+}
+
 /// Without the `webrtc` handshake instruction the classic display path must
 /// stay in charge: image instructions flow and the media channel stays
 /// empty — a `?webrtc=1` client never gets a black screen, and a non-webrtc
