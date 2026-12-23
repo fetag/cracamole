@@ -250,11 +250,12 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
             event = ctx.events.recv() => {
                 let Some(event) = event else { return Ok(()) };
                 if let InputEvent::Resize { width, height } = event {
-                    // Clamp width and height identically: RDP desktop dimensions
-                    // need not be even, and this matches the initial desktop size
-                    // in connect.rs. The old `& !1` rounded width only, so an
-                    // odd-width window was truncated by 1px (asymmetric with height).
-                    let target = (width.clamp(200, crate::image::MAX_DIMENSION),
+                    // MS-RDPEDISP 2.2.2.2.1: the monitor width MUST NOT be odd
+                    // (200..=8192); height has no evenness rule. IronRDP rounds an
+                    // odd width down itself (logging a warning), so pre-round width
+                    // here for a spec-clean request; height stays unrounded. This
+                    // width/height asymmetry is intentional and spec-required.
+                    let target = (width.clamp(200, crate::image::MAX_DIMENSION) & !1,
                         height.clamp(200, crate::image::MAX_DIMENSION));
                     if target.0 >= 200 && target.1 >= 200 && target != (u32::from(desktop.0), u32::from(desktop.1)) {
                         resize = Some((target, Instant::now() + RESIZE_DEBOUNCE));
