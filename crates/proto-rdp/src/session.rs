@@ -211,6 +211,11 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
                         )
                         .map_err(|e| session_error(format!("H.264 encoder setup failed: {e}")))?,
                     );
+                    tracing::debug!(
+                        w = image.width(),
+                        h = image.height(),
+                        "H.264 video pipeline (re)created at image size"
+                    );
                 }
                 // The encode + media handoff runs under its own
                 // cancellation gate: once this branch's future completed,
@@ -336,6 +341,13 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
                 // desktop == image, so this check is a no-op in that case.
                 let resized = (image.width(), image.height());
                 if resized != desktop {
+                    tracing::debug!(
+                        new_w = resized.0,
+                        new_h = resized.1,
+                        old_w = desktop.0,
+                        old_h = desktop.1,
+                        "RDP desktop geometry changed via pipeline auto-resize; resyncing display + H.264 pipeline"
+                    );
                     display.resize(u32::from(resized.0), u32::from(resized.1));
                     desktop = resized;
                     // Geometry changed: rebuild the H.264 pipeline at the new size.
