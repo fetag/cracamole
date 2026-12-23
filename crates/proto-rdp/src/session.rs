@@ -399,15 +399,24 @@ pub async fn run_rdp(mut ctx: SessionCtx, settings: RdpSettings) -> Result<(), S
             }
             _ = resize_due => {
                 if let Some(((w, h), _)) = resize.take() {
+                    // Diagnostic: is the Display Control Virtual Channel ready (has the
+                    // server sent its capabilities PDU)? encode_resize returns None when
+                    // it is not — which is what happens against servers that do not
+                    // support Display Control (e.g. xrdp), leaving the desktop un-resized
+                    // and the client letterboxed at the initial ratio.
+                    let dc_ready = stage.display_control_capabilities().is_some();
                     match stage.encode_resize(w, h, None, None) {
                         Some(Ok(frame)) => {
-                            tracing::debug!("requesting RDP desktop resize to {w}x{h}");
+                            tracing::debug!(dc_ready, "requesting RDP desktop resize to {w}x{h}");
                             framed.write_all(&frame).await.map_err(|e| {
                                 SessionError::plugin(Status::UpstreamUnavailable, format!("RDP write failed: {e}"))
                             })?;
                         }
                         // The Display Control channel is still opening; try again shortly.
-                        None => resize = Some(((w, h), Instant::now() + RESIZE_RETRY)),
+                        None => {
+                            tracing::debug!(dc_ready, w, h, "RDP resize DEFERRED: encode_resize returned None — Display Control channel not ready (server sent no capabilities PDU); retrying");
+                            resize = Some(((w, h), Instant::now() + RESIZE_RETRY));
+                        }
                         Some(Err(e)) => tracing::warn!("RDP resize request failed: {e}"),
                     }
                 }
